@@ -1,55 +1,57 @@
-{
-  "productName": "LVLauncher",
-  "version": "0.1.0",
-  "identifier": "com.lvlauncher.desktop",
-  "build": {
-    "frontendDist": "../dist",
-    "devUrl": "http://localhost:8443",
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build"
-  },
-  "app": {
-    "windows": [
-      {
-        "title": "LVLauncher",
-        "width": 940,
-        "height": 580,
-        "minWidth": 900,
-        "minHeight": 560,
-        "decorations": false,
-        "transparent": false,
-        "dragDropEnabled": true,
-        "resizable": true,
-        "fullscreen": false
-      }
-    ],
-    "security": {
-      "csp": null
-    }
-  },
-  "bundle": {
-    "active": true,
-    "createUpdaterArtifacts": true,
-    "targets": ["nsis"],
-    "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
-    ],
-    "windows": {
-      "nsis": {
-        "installMode": "currentUser"
-      }
-    }
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUyOEE5OUE2RUJENDZDOEUKUldTT2JOVHJwcG1LVXZ4anRWVkdVaGpSRjR5WU5DV1R5cU9ZNm9iVHlsbGptdUdLeGc4aDBRTWMK",
-      "endpoints": [
-        "https://github.com/Eeqzy/Lvlauncher/releases/latest/download/latest.json"
-      ]
-    }
-  }
+﻿{
+    "productName":  "LVLauncher",
+    "version":  "0.1.1",
+    "identifier":  "com.lvlauncher.desktop",
+    "build":  {
+                  "frontendDist":  "../dist",
+                  "devUrl":  "http://localhost:8443",
+                  "beforeDevCommand":  "npm run dev",
+                  "beforeBuildCommand":  "npm run build"
+              },
+    "app":  {
+                "windows":  [
+                                {
+                                    "title":  "LVLauncher",
+                                    "width":  940,
+                                    "height":  580,
+                                    "minWidth":  900,
+                                    "minHeight":  560,
+                                    "decorations":  false,
+                                    "transparent":  false,
+                                    "dragDropEnabled":  true,
+                                    "resizable":  true,
+                                    "fullscreen":  false
+                                }
+                            ],
+                "security":  {
+                                 "csp":  null
+                             }
+            },
+    "bundle":  {
+                   "active":  true,
+                   "createUpdaterArtifacts":  true,
+                   "targets":  [
+                                   "nsis"
+                               ],
+                   "icon":  [
+                                "icons/32x32.png",
+                                "icons/128x128.png",
+                                "icons/128x128@2x.png",
+                                "icons/icon.icns",
+                                "icons/icon.ico"
+                            ],
+                   "windows":  {
+                                   "nsis":  {
+                                                "installMode":  "currentUser"
+                                            }
+                               }
+               },
+    "plugins":  {
+                    "updater":  {
+                                    "pubkey":  "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUyOEE5OUE2RUJENDZDOEUKUldTT2JOVHJwcG1LVXZ4anRWVkdVaGpSRjR5WU5DV1R5cU9ZNm9iVHlsbGptdUdLeGc4aDBRTWMK",
+                                    "endpoints":  [
+                                                      "https://github.com/Eeqzy/Lvlauncher/releases/latest/download/latest.json"
+                                                  ]
+                                }
+                }
 }

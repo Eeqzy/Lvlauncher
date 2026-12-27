@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "lvlauncher"
-version = "0.1.0"
+version = "0.1.1"
 description = "LVLauncher for Minecraft"
 authors = ["You"]
 license = ""
@@ -45,3 +45,4 @@ opt-level = "s"
 debug = false
 lto = true
 strip = true
+
