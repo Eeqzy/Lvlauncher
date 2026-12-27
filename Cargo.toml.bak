@@ -1,0 +1,38 @@
+[package]
+name = "lvlauncher"
+version = "0.1.0"
+description = "LVLauncher for Minecraft"
+authors = ["You"]
+license = ""
+repository = ""
+default-run = "lvlauncher"
+edition = "2021"
+rust-version = "1.70"
+
+[[bin]]
+name = "lvlauncher"
+path = "src-tauri/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.0.0-rc", features = [] }
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+tauri = { version = "2.0.0-rc", features = ["shell-open", "dialog-open", "dialog-save"] }
+
+[features]
+# by default Tauri runs in production mode
+# when `tauri dev` runs it is executed with `dev` feature
+default = [ "dev" ]
+dev = []
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.release]
+opt-level = "s"
+debug = false
+lto = true
+strip = true

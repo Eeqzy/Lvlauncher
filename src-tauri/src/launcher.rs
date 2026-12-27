@@ -1,0 +1,456 @@
+use crate::downloader::{current_os_name, is_rule_allowed, maven_coord_to_path};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use zip::ZipArchive;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+struct MergedProfile {
+    main_class: String,
+    libraries: Vec<Value>,
+    jvm_args: Vec<Value>,
+    game_args: Vec<Value>,
+    legacy_minecraft_args: Option<String>,
+    assets_index_name: String,
+    version_type: String,
+    jar_path: PathBuf,
+}
+
+fn load_and_merge_profile(
+    version_id: &str,
+    game_dir: &Path,
+    visited: &mut HashSet<String>,
+) -> Result<MergedProfile, String> {
+    if !visited.insert(version_id.to_string()) {
+        return Err(format!("Обнаружена циклическая зависимость inheritsFrom: {}", version_id));
+    }
+
+    let json_path = game_dir
+        .join("versions")
+        .join(version_id)
+        .join(format!("{}.json", version_id));
+    let raw = fs::read_to_string(&json_path)
+        .map_err(|e| format!("Ошибка чтения профиля {:?}: {}", json_path, e))?;
+    let json: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Ошибка разбора JSON {:?}: {}", json_path, e))?;
+
+    let own_jar = game_dir
+        .join("versions")
+        .join(version_id)
+        .join(format!("{}.jar", version_id));
+
+    let own_libraries = json
+        .get("libraries")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let own_jvm_args = json
+        .get("arguments")
+        .and_then(|a| a.get("jvm"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let own_game_args = json
+        .get("arguments")
+        .and_then(|a| a.get("game"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let own_legacy = json
+        .get("minecraftArguments")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let own_main_class = json
+        .get("mainClass")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let own_assets = json
+        .get("assetIndex")
+        .and_then(|a| a.get("id"))
+        .and_then(|v| v.as_str())
+        .or_else(|| json.get("assets").and_then(|v| v.as_str()))
+        .map(|s| s.to_string());
+    let own_type = json
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    if let Some(parent_id) = json.get("inheritsFrom").and_then(|v| v.as_str()) {
+        let parent = load_and_merge_profile(parent_id, game_dir, visited)?;
+
+        // Child libraries first so deduplication prefers child versions
+        let mut libraries = own_libraries;
+        libraries.extend(parent.libraries);
+
+        let mut jvm_args = parent.jvm_args;
+        jvm_args.extend(own_jvm_args);
+
+        let mut game_args = parent.game_args;
+        game_args.extend(own_game_args);
+
+        let jar_path = if own_jar.is_file() {
+            own_jar
+        } else {
+            parent.jar_path
+        };
+
+        Ok(MergedProfile {
+            main_class: own_main_class.unwrap_or(parent.main_class),
+            libraries,
+            jvm_args,
+            game_args,
+            legacy_minecraft_args: own_legacy.or(parent.legacy_minecraft_args),
+            assets_index_name: own_assets.unwrap_or(parent.assets_index_name),
+            version_type: own_type.unwrap_or(parent.version_type),
+            jar_path,
+        })
+    } else {
+        Ok(MergedProfile {
+            main_class: own_main_class
+                .ok_or_else(|| format!("В профиле {} отсутствует mainClass", version_id))?,
+            libraries: own_libraries,
+            jvm_args: own_jvm_args,
+            game_args: own_game_args,
+            legacy_minecraft_args: own_legacy,
+            assets_index_name: own_assets.unwrap_or_else(|| version_id.to_string()),
+            version_type: own_type.unwrap_or_else(|| "release".to_string()),
+            jar_path: own_jar,
+        })
+    }
+}
+
+fn artifact_dedup_key(lib: &Value) -> Option<String> {
+    let name = lib.get("name")?.as_str()?;
+    let main_part = name.split('@').next().unwrap_or(name);
+    let parts: Vec<&str> = main_part.split(':').collect();
+    if parts.len() >= 4 {
+        Some(format!("{}:{}:{}", parts[0], parts[1], parts[3]))
+    } else if parts.len() >= 2 {
+        Some(format!("{}:{}", parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+fn resolve_library_jar_path(lib: &Value, game_dir: &Path) -> Option<PathBuf> {
+    if let Some(rel_path) = lib
+        .get("downloads")
+        .and_then(|d| d.get("artifact"))
+        .and_then(|a| a.get("path"))
+        .and_then(|v| v.as_str())
+    {
+        return Some(game_dir.join("libraries").join(rel_path));
+    }
+    if let Some(name) = lib.get("name").and_then(|v| v.as_str()) {
+        if let Ok(rel_path) = maven_coord_to_path(name) {
+            return Some(game_dir.join("libraries").join(rel_path));
+        }
+    }
+    None
+}
+
+fn extract_natives(
+    libraries: &[Value],
+    game_dir: &Path,
+    natives_dir: &Path,
+) -> Result<(), String> {
+    fs::create_dir_all(natives_dir)
+        .map_err(|e| format!("Ошибка создания папки natives: {}", e))?;
+
+    let os_name = current_os_name();
+    let arch_bits = if cfg!(target_pointer_width = "64") {
+        "64"
+    } else {
+        "32"
+    };
+
+    for lib in libraries {
+        let rules = lib.get("rules").and_then(|v| v.as_array());
+        if !is_rule_allowed(rules.map(|v| v.as_slice())) {
+            continue;
+        }
+
+        let natives_map = match lib.get("natives").and_then(|v| v.as_object()) {
+            Some(m) => m,
+            None => continue,
+        };
+        let raw_key = match natives_map.get(os_name).and_then(|v| v.as_str()) {
+            Some(k) => k,
+            None => continue,
+        };
+        let classifier_key = raw_key.replace("${arch}", arch_bits);
+
+        let native_rel_path = match lib
+            .get("downloads")
+            .and_then(|d| d.get("classifiers"))
+            .and_then(|c| c.get(&classifier_key))
+            .and_then(|a| a.get("path"))
+            .and_then(|v| v.as_str())
+        {
+            Some(p) => p,
+            None => continue,
+        };
+
+        let jar_path = game_dir.join("libraries").join(native_rel_path);
+        if !jar_path.is_file() {
+            continue;
+        }
+
+        let excludes: Vec<String> = lib
+            .get("extract")
+            .and_then(|e| e.get("exclude"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let file = File::open(&jar_path)
+            .map_err(|e| format!("Ошибка открытия native jar {:?}: {}", jar_path, e))?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| format!("Ошибка чтения zip {:?}: {}", jar_path, e))?;
+
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("Ошибка чтения элемента zip: {}", e))?;
+            let name = entry.name().to_string();
+
+            if entry.is_dir() || excludes.iter().any(|ex| name.starts_with(ex)) {
+                continue;
+            }
+
+            let is_native_lib = name.ends_with(".dll")
+                || name.ends_with(".so")
+                || name.ends_with(".dylib")
+                || name.contains(".so.");
+            if !is_native_lib {
+                continue;
+            }
+
+            let out_name = Path::new(&name)
+                .file_name()
+                .ok_or_else(|| format!("Некорректное имя файла в архиве: {}", name))?;
+            let out_path = natives_dir.join(out_name);
+            let mut out_file = File::create(&out_path)
+                .map_err(|e| format!("Ошибка создания {:?}: {}", out_path, e))?;
+            io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("Ошибка распаковки {:?}: {}", out_path, e))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn build_classpath(libraries: &[Value], game_dir: &Path, version_jar: &Path) -> String {
+    let mut seen_artifacts: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut cp_entries: Vec<String> = Vec::new();
+
+    for lib in libraries {
+        let rules = lib.get("rules").and_then(|v| v.as_array());
+        if !is_rule_allowed(rules.map(|v| v.as_slice())) {
+            continue;
+        }
+
+        if let Some(key) = artifact_dedup_key(lib) {
+            if !seen_artifacts.insert(key) {
+                continue;
+            }
+        }
+
+        if let Some(jar_path) = resolve_library_jar_path(lib, game_dir) {
+            if jar_path.is_file() && seen_paths.insert(jar_path.clone()) {
+                cp_entries.push(jar_path.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    if version_jar.is_file() {
+        cp_entries.push(version_jar.to_string_lossy().to_string());
+    }
+
+    let separator = if cfg!(target_os = "windows") {
+        ";"
+    } else {
+        ":"
+    };
+    cp_entries.join(separator)
+}
+
+fn expand_argument_values(items: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(s) = item.as_str() {
+            out.push(s.to_string());
+        } else if let Some(obj) = item.as_object() {
+            let rules = obj.get("rules").and_then(|v| v.as_array());
+            if !is_rule_allowed(rules.map(|v| v.as_slice())) {
+                continue;
+            }
+            if let Some(val) = obj.get("value") {
+                if let Some(s) = val.as_str() {
+                    out.push(s.to_string());
+                } else if let Some(arr) = val.as_array() {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            out.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn substitute_vars(arg: &str, vars: &[(&str, &str)]) -> String {
+    let mut result = arg.to_string();
+    for (key, value) in vars {
+        result = result.replace(key, value);
+    }
+    result
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn launch_minecraft(
+    java_path: String,
+    version_id: String,
+    game_dir: String,
+    username: String,
+    uuid: String,
+    access_token: String,
+    ram_mb: u32,
+    app_handle: AppHandle,
+) -> Result<(), String> {
+    let game_path = PathBuf::from(&game_dir);
+    let mut visited = HashSet::new();
+    let profile = load_and_merge_profile(&version_id, &game_path, &mut visited)?;
+
+    let natives_dir = game_path.join("versions").join(&version_id).join("natives");
+    extract_natives(&profile.libraries, &game_path, &natives_dir)?;
+
+    let classpath = build_classpath(&profile.libraries, &game_path, &profile.jar_path);
+    let assets_root = game_path.join("assets");
+    let libraries_dir = game_path.join("libraries");
+    let cp_sep = if cfg!(target_os = "windows") {
+        ";"
+    } else {
+        ":"
+    };
+
+    let natives_str = natives_dir.to_string_lossy().to_string();
+    let game_dir_str = game_path.to_string_lossy().to_string();
+    let assets_root_str = assets_root.to_string_lossy().to_string();
+    let libs_dir_str = libraries_dir.to_string_lossy().to_string();
+
+    let vars: Vec<(&str, &str)> = vec![
+        ("${auth_player_name}", &username),
+        ("${version_name}", &version_id),
+        ("${game_directory}", &game_dir_str),
+        ("${assets_root}", &assets_root_str),
+        ("${assets_index_name}", &profile.assets_index_name),
+        ("${auth_uuid}", &uuid),
+        ("${auth_access_token}", &access_token),
+        ("${user_type}", "msa"),
+        ("${version_type}", &profile.version_type),
+        ("${natives_directory}", &natives_str),
+        ("${launcher_name}", "LVLauncher"),
+        ("${launcher_version}", "0.1.0"),
+        ("${classpath}", &classpath),
+        ("${library_directory}", &libs_dir_str),
+        ("${classpath_separator}", cp_sep),
+        ("${clientid}", "0"),
+        ("${auth_xuid}", "0"),
+        ("${resolution_width}", "1280"),
+        ("${resolution_height}", "720"),
+    ];
+
+    let mut cmd_args: Vec<String> = Vec::new();
+    let min_ram = ram_mb.min(512);
+    cmd_args.push(format!("-Xmx{}M", ram_mb));
+    cmd_args.push(format!("-Xms{}M", min_ram));
+    cmd_args.push(format!("-Djava.library.path={}", natives_str));
+
+    let expanded_jvm = expand_argument_values(&profile.jvm_args);
+    let mut has_cp = false;
+    for arg in expanded_jvm {
+        let sub = substitute_vars(&arg, &vars);
+        if sub == "-cp" || sub == "-classpath" {
+            has_cp = true;
+        }
+        cmd_args.push(sub);
+    }
+    if !has_cp {
+        cmd_args.push("-cp".to_string());
+        cmd_args.push(classpath.clone());
+    }
+
+    cmd_args.push(profile.main_class);
+
+    if !profile.game_args.is_empty() {
+        for arg in expand_argument_values(&profile.game_args) {
+            cmd_args.push(substitute_vars(&arg, &vars));
+        }
+    } else if let Some(legacy) = profile.legacy_minecraft_args {
+        for arg in legacy.split_whitespace() {
+            cmd_args.push(substitute_vars(arg, &vars));
+        }
+    }
+
+    let mut cmd = Command::new(&java_path);
+    cmd.args(&cmd_args)
+        .current_dir(&game_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Ошибка запуска Java ({}): {}", java_path, e))?;
+
+    if let Some(stdout) = child.stdout.take() {
+        let handle = app_handle.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let _ = handle.emit("game-log", line);
+            }
+        });
+    }
+
+    if let Some(stderr) = child.stderr.take() {
+        let handle = app_handle.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let _ = handle.emit("game-log", line);
+            }
+        });
+    }
+
+    // Keep waiting in background so zombie processes are reaped
+    let handle = app_handle.clone();
+    tokio::spawn(async move {
+        if let Ok(status) = child.wait().await {
+            let _ = handle.emit(
+                "game-log",
+                format!("[LVLauncher] Minecraft exited with status: {}", status),
+            );
+        }
+    });
+
+    Ok(())
+}

@@ -1,0 +1,47 @@
+[package]
+name = "lvlauncher"
+version = "0.1.0"
+description = "LVLauncher for Minecraft"
+authors = ["You"]
+license = ""
+repository = ""
+edition = "2021"
+rust-version = "1.70"
+
+[build-dependencies]
+tauri-build = { version = "2.0.0", features = [] }
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+tauri = { version = "2.0.0", features = [] }
+reqwest = { version = "0.11", features = ["json"] }
+tokio = { version = "1", features = ["full"] }
+sha1 = "0.10"
+hex = "0.4"
+zip = "0.6"
+regex = "1"
+futures = "0.3"
+toml = "0.8"
+md-5 = "0.10"
+rfd = "0.15"
+tauri-plugin-updater = "2.0.0"
+tauri-plugin-process = "2.0.0"
+
+[lib]
+name = "lvlauncher"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["dev"]
+dev = []
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.release]
+opt-level = "s"
+debug = false
+lto = true
+strip = true

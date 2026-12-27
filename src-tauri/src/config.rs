@@ -1,0 +1,85 @@
+use crate::auth::Account;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use tauri::{AppHandle, Manager};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceProfile {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub loader_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LauncherConfig {
+    pub ram_mb: u32,
+    pub java_path: String,
+    pub game_dir: String,
+    pub selected_version: String,
+    pub selected_loader: String,
+    pub accounts: Vec<Account>,
+    pub active_account_uuid: Option<String>,
+    pub close_on_launch: bool,
+    #[serde(default)]
+    pub instances: Vec<InstanceProfile>,
+    #[serde(default)]
+    pub active_instance_id: Option<String>,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            ram_mb: 4096,
+            java_path: String::new(),
+            game_dir: String::new(),
+            selected_version: String::new(),
+            selected_loader: "vanilla".to_string(),
+            accounts: Vec::new(),
+            active_account_uuid: None,
+            close_on_launch: false,
+            instances: Vec::new(),
+            active_instance_id: None,
+        }
+    }
+}
+
+fn config_file_path(app_handle: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app_handle
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("Не удалось получить app_config_dir: {}", e))?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Не удалось создать папку конфигурации: {}", e))?;
+    Ok(dir.join("config.json"))
+}
+
+pub fn load_config_inner(app_handle: &AppHandle) -> Result<LauncherConfig, String> {
+    let path = config_file_path(app_handle)?;
+    if !path.is_file() {
+        return Ok(LauncherConfig::default());
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("Ошибка чтения config.json: {}", e))?;
+    serde_json::from_str(&raw).map_err(|e| format!("Ошибка разбора config.json: {}", e))
+}
+
+pub fn save_config_inner(config: &LauncherConfig, app_handle: &AppHandle) -> Result<(), String> {
+    let path = config_file_path(app_handle)?;
+    let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|e| format!("Ошибка сериализации config.json: {}", e))?;
+    fs::write(&path, bytes).map_err(|e| format!("Ошибка записи config.json: {}", e))
+}
+
+#[tauri::command]
+pub fn load_config(app_handle: AppHandle) -> Result<LauncherConfig, String> {
+    load_config_inner(&app_handle)
+}
+
+#[tauri::command]
+pub fn save_config(config: LauncherConfig, app_handle: AppHandle) -> Result<(), String> {
+    save_config_inner(&config, &app_handle)
+}

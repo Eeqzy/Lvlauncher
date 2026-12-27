@@ -1,0 +1,23 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/schema.json",
+  "productName": "LVLauncher",
+  "version": "0.1.0",
+  "identifier": "com.lvlauncher.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "LVLauncher",
+        "width": 910,
+        "height": 560,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ]
+  }
+}
