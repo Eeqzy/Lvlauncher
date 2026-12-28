@@ -116,8 +116,12 @@ pub fn toggle_mod(game_dir: String, file_name: String) -> Result<bool, String> {
         return Err(format!("Файл мода не найден: {}", file_name));
     }
 
-    let (new_name, new_enabled) = if file_name.ends_with(".jar.disabled") {
-        (file_name.trim_end_matches(".disabled").to_string(), true)
+    let (new_name, new_enabled) = if let Some(stripped) = file_name.strip_suffix(".disabled") {
+        if stripped.ends_with(".jar") {
+            (stripped.to_string(), true)
+        } else {
+            return Err(format!("Неподдерживаемое расширение файла: {}", file_name));
+        }
     } else if file_name.ends_with(".jar") {
         (format!("{}.disabled", file_name), false)
     } else {

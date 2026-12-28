@@ -178,12 +178,16 @@ export async function launchMinecraft(params: {
   javaPath: string;
   versionId: string;
   gameDir: string;
+  instanceDir?: string | null;
   username: string;
   uuid: string;
   accessToken: string;
   ramMb: number;
 }): Promise<void> {
-  return invoke<void>("launch_minecraft", params);
+  return invoke<void>("launch_minecraft", {
+    ...params,
+    instanceDir: params.instanceDir?.trim() ? params.instanceDir.trim() : null,
+  });
 }
 
 // Local Mods Manager

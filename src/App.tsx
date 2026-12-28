@@ -183,23 +183,6 @@ function pickBestJava(list: JavaInfo[]): JavaInfo | undefined {
   );
 }
 
-function getRequiredJavaLabel(mcVersion: string): string {
-  const match = mcVersion.match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
-  if (!match) return "Java 17+";
-  const major = Number(match[1]);
-  const minor = Number(match[2]);
-  const patch = match[3] ? Number(match[3]) : 0;
-
-  if (major >= 26) return "Требуется Java 25+";
-  if (major === 1) {
-    if (minor >= 21 || (minor === 20 && patch >= 5)) return "Java 21+";
-    if (minor >= 18) return "Java 17+";
-    if (minor === 17) return "Java 16+";
-    return "Java 8";
-  }
-  return "Java 21+";
-}
-
 function resolveLaunchVersionId(loader: Loader, mcVersion: string, loaderVersion: string): string {
   switch (loader) {
     case "Fabric": return `fabric-loader-${loaderVersion}-${mcVersion}`;
@@ -402,8 +385,8 @@ function AboutLauncher({
   return <section className={`${surface} divide-y divide-edge`} aria-labelledby="about-title">
     <h2 id="about-title" className="px-4 py-3 text-[15px]">О лаунчере</h2>
     <div className="flex flex-wrap items-center gap-3 p-4">
-      <span className="grid size-11 shrink-0 place-items-center rounded-[9px] border border-accent/25 bg-accent/14 text-warm">
-        <AccentLogo accentColor={accent} className="size-7" />
+      <span className="flex size-11 shrink-0 items-center justify-center">
+        <AccentLogo accentColor={accent} className="h-full w-full" />
       </span>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2"><h3 className="text-base">LVLauncher</h3><span className={`${tag} font-mono`}>{versionLabel} · Stable</span></div>
@@ -436,9 +419,7 @@ function AboutLauncher({
       )}
     </div>
     <div className="flex flex-wrap items-center gap-x-4 px-4 py-1">
-      {([["GitHub", "https://github.com/Eeqzy/Lvlauncher"], ["Discord", "https://discord.com/"], ["Сайт", "https://www.minecraft.net/"]] as const).map(([label, url]) => (
-        <a key={label} className="inline-flex min-h-10 items-center gap-1.5 rounded-md text-sm text-warm hover:underline" href={url} target="_blank" rel="noreferrer">{label}<Icon name="external" size={13}/></a>
-      ))}
+      <a className="inline-flex min-h-10 items-center gap-1.5 rounded-md text-sm text-warm hover:underline" href="https://github.com/Eeqzy/Lvlauncher" target="_blank" rel="noreferrer">GitHub<Icon name="external" size={13}/></a>
     </div>
   </section>;
 }
@@ -805,6 +786,12 @@ export default function App() {
         try {
           unlistenProgress = await onDownloadProgress((p) => { setDownloadProgress(p); });
           unlistenLog = await onGameLog((line) => {
+            const exitMatch = line.match(/\[LVLauncher\] Minecraft exited with status:\s*(.+)/);
+            if (exitMatch && !/(?:exit code:\s*0|^0$)\s*$/i.test(exitMatch[1].trim())) {
+              writeLog("ERROR", line);
+              setModal("console");
+              return;
+            }
             const label = /ERROR|Exception/i.test(line) ? "ERROR" : /WARN/i.test(line) ? "WARN" : "GAME";
             writeLog(label, line);
           });
@@ -1187,7 +1174,7 @@ export default function App() {
 
   async function handleOpenInstanceFolder() {
     if (!isTauriRuntime() || !activeInstanceDir) return;
-    try { await openGameFolder(joinPath(activeInstanceDir, "mods")); } catch (e) { setNotice(`Не удалось открыть папку сборки: ${String(e)}`); }
+    try { await openGameFolder(activeInstanceDir); } catch (e) { setNotice(`Не удалось открыть папку сборки: ${String(e)}`); }
   }
 
   async function handlePickGameDir() {
@@ -1276,6 +1263,7 @@ export default function App() {
       const msg = String(e);
       writeLog("ERROR", msg);
       setNotice(`Ошибка загрузки: ${msg}`);
+      setModal("console");
     } finally {
       setIsLaunching(false);
       setDownloadProgress(null);
@@ -1332,6 +1320,7 @@ export default function App() {
         javaPath,
         versionId: targetVersionId,
         gameDir,
+        instanceDir: activeInstanceDir || null,
         username: activeAccount.username,
         uuid: activeAccount.uuid,
         accessToken: activeAccount.access_token,
@@ -1339,7 +1328,6 @@ export default function App() {
       });
 
       setNotice(`Minecraft ${targetVersionId} запущен.`);
-      setModal("console");
       if (closeOnLaunch) {
         await minimizeLauncherWindow();
       }
@@ -1347,6 +1335,7 @@ export default function App() {
       const msg = String(e);
       writeLog("ERROR", msg);
       setNotice(`Ошибка запуска: ${msg}`);
+      setModal("console");
     } finally {
       setIsLaunching(false);
       setDownloadProgress(null);
@@ -1638,8 +1627,8 @@ export default function App() {
 
       <aside className={`relative z-20 flex shrink-0 flex-col gap-4 border-r border-divider bg-frame py-4 transition-[width,padding] duration-200 ${collapsed ? "w-[60px] px-[7px]" : "w-[215px] px-4 max-sm:absolute max-sm:inset-y-0 max-sm:left-0"}`} aria-label="Боковая панель">
         <div data-tauri-drag-region className={`flex h-8 shrink-0 items-center gap-2 ${collapsed ? "justify-center" : "justify-start"}`}>
-          <span data-tauri-drag-region className="grid size-8 shrink-0 place-items-center rounded-[9px] border border-accent/25 bg-accent/14 text-warm">
-            <AccentLogo accentColor={accent} className="size-6" />
+          <span data-tauri-drag-region className="flex size-8 shrink-0 items-center justify-center">
+            <AccentLogo accentColor={accent} className="h-full w-full" />
           </span>
           {!collapsed && <span data-tauri-drag-region className="overflow-hidden whitespace-nowrap text-[17px] font-bold tracking-[-0.04em]">LVLauncher</span>}
         </div>
@@ -1799,7 +1788,7 @@ export default function App() {
             <div ref={versionBox} className="relative min-w-0 flex-1" onKeyDown={event => { if (event.key === "Escape" && versionOpen) { event.stopPropagation(); closeVersion(); } }}>
               <button ref={versionTrigger} aria-expanded={versionOpen} onClick={() => { if (versionOpen) closeVersion(); else { setLoaderFilter(selectedLoader); setVersionSearch(""); setAccountOpen(false); setVersionOpen(true); } }} className={`${control} h-[46px] min-w-0 w-full justify-start bg-panel text-left`}>
                 <span className="hidden text-warm min-[850px]:inline"><Icon name="layers" size={17}/></span>
-                <span className="min-w-0 flex-1"><strong className="block truncate text-sm leading-4">{selectedLoader} <span className="font-mono">{selectedVersion}</span></strong><span className="block truncate text-xs text-muted">{isVersionInstalled(selectedLoader, selectedVersion) ? "Установлено" : "Не установлено"} · {getRequiredJavaLabel(selectedVersion)}</span></span>
+                <span className="min-w-0 flex-1"><strong className="block truncate text-sm leading-4">{selectedLoader} <span className="font-mono">{selectedVersion}</span></strong><span className="block truncate text-xs text-muted">{isVersionInstalled(selectedLoader, selectedVersion) ? "Установлено" : "Не установлено"}</span></span>
                 <span className="text-muted"><Icon name="down" size={14}/></span>
               </button>
               {versionOpen && <section ref={versionPopover} id="version-picker" aria-label="Выбор версии игры" className={`${popoverSurface} @container h-[380px] w-[440px] overflow-x-hidden overflow-y-auto`}>

@@ -16,8 +16,8 @@ const OAUTH_WINDOW_LABEL: &str = "ms-oauth";
 
 const MS_AUTHORIZE_URL: &str = "https://login.live.com/oauth20_authorize.srf";
 const MS_TOKEN_URL: &str = "https://login.live.com/oauth20_token.srf";
-const MS_REDIRECT_URI: &str = "https://live.com";
-const MS_SCOPE: &str = "service::https://xboxlive.com::MBI_SSL";
+const MS_REDIRECT_URI: &str = "https://login.live.com/oauth20_desktop.srf";
+const MS_SCOPE: &str = "service::user.auth.xboxlive.com::MBI_SSL";
 
 const XBL_AUTH_URL: &str = "https://user.auth.xboxlive.com/user/authenticate";
 const XSTS_AUTH_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";

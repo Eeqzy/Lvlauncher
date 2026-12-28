@@ -472,6 +472,7 @@ pub async fn launch_minecraft(
     java_path: String,
     version_id: String,
     game_dir: String,
+    instance_dir: Option<String>,
     username: String,
     uuid: String,
     access_token: String,
@@ -479,6 +480,20 @@ pub async fn launch_minecraft(
     app_handle: AppHandle,
 ) -> Result<(), String> {
     let game_path = PathBuf::from(&game_dir);
+    let effective_game_dir = match instance_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            fs::create_dir_all(&path)
+                .map_err(|e| format!("Ошибка создания папки сборки {:?}: {}", path, e))?;
+            path
+        }
+        None => game_path.clone(),
+    };
+
     let mut visited = HashSet::new();
     let profile = load_and_merge_profile(&version_id, &game_path, &mut visited)?;
 
@@ -495,7 +510,7 @@ pub async fn launch_minecraft(
     };
 
     let natives_str = natives_dir.to_string_lossy().to_string();
-    let game_dir_str = game_path.to_string_lossy().to_string();
+    let game_dir_str = effective_game_dir.to_string_lossy().to_string();
     let assets_root_str = assets_root.to_string_lossy().to_string();
     let libs_dir_str = libraries_dir.to_string_lossy().to_string();
 
@@ -572,7 +587,7 @@ pub async fn launch_minecraft(
 
     let mut cmd = Command::new(&java_path);
     cmd.args(&cmd_args)
-        .current_dir(&game_path)
+        .current_dir(&effective_game_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
