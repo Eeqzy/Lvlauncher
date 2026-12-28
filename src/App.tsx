@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, FormEvent, ReactNode } from "react";
+import lv2Logo from './assets/lv2.png';
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
@@ -35,7 +36,6 @@ import {
   saveConfig,
   searchModrinthMods,
   setActiveAccount,
-  startMicrosoftOauth,
   toggleMaximizeLauncherWindow,
   toggleMod as toggleModApi,
   type Account as BackendAccount,
@@ -49,6 +49,7 @@ import {
   type ModrinthProjectDetail,
   type ModrinthVersionInfo,
 } from "./api/tauri";
+import { PlayerAvatar } from "./components/PlayerAvatar";
 
 const glyphs = {
   cube: "m12 2.8 8 4.6v9.2l-8 4.6-8-4.6V7.4z M4 7.4 12 12l8-4.6 M12 12v9.2",
@@ -234,19 +235,41 @@ function Modal({ title, close, children, consoleMode = false }: { title: string;
   </dialog>;
 }
 
-function PlayerAvatar({ account, className = "size-7" }: { account?: BackendAccount | null; className?: string }) {
-  const isMs = account?.account_type === "microsoft" && !!account.uuid;
-  const [src, setSrc] = useState(isMs ? skinUrl(account!.uuid) : STEVE_AVATAR);
-  useEffect(() => {
-    setSrc(isMs ? skinUrl(account!.uuid) : STEVE_AVATAR);
-  }, [isMs, account?.uuid]);
-  return <img aria-hidden="true" alt="" src={src} onError={() => setSrc(STEVE_AVATAR)} className={`${className} shrink-0 rounded-full bg-hover object-cover`} loading="lazy"/>;
-}
-
 // Item 2: Custom React tooltip replacing native Windows title="..."
 function CompatibilityBadge({ warning }: { warning: string }) {
   const [visible, setVisible] = useState(false);
+  const [tooltipPosition, setTooltipPosition] = useState({ top: 0, left: 0 });
+  const [tooltipRef, setTooltipRef] = useState<HTMLSpanElement | null>(null);
+
   if (!warning) return null;
+
+  // Handle positioning of tooltip using React Portal
+  useEffect(() => {
+    if (visible && tooltipRef) {
+      const rect = tooltipRef.getBoundingClientRect();
+      const tooltipHeight = rect.height;
+      const tooltipWidth = rect.width;
+      
+      // Calculate position to avoid clipping at the top/bottom
+      let top = window.scrollY + rect.top - tooltipHeight - 8;
+      let left = window.scrollX + rect.left + rect.width / 2 - tooltipWidth / 2;
+      
+      // Ensure tooltip stays within viewport
+      if (top < 10) {
+        top = window.scrollY + rect.bottom + 8;
+      }
+      
+      // Adjust for horizontal overflow
+      if (left < 10) {
+        left = 10;
+      } else if (left + tooltipWidth > window.innerWidth - 10) {
+        left = window.innerWidth - tooltipWidth - 10;
+      }
+      
+      setTooltipPosition({ top, left });
+    }
+  }, [visible, tooltipRef]);
+
   return (
     <span
       className="relative inline-flex shrink-0 items-center"
@@ -259,12 +282,14 @@ function CompatibilityBadge({ warning }: { warning: string }) {
     >
       <span className="grid size-4 cursor-help place-items-center rounded-[4px] bg-[#3d2c12] text-xs font-bold text-[#ffd47c]">!</span>
       {visible && (
-        <span
+        <div 
+          ref={setTooltipRef}
           role="tooltip"
-          className="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 w-max max-w-[240px] -translate-x-1/2 whitespace-normal rounded-lg border border-popover-edge bg-popover px-2.5 py-1.5 text-xs font-normal leading-snug text-ink shadow-[0_8px_24px_#00000080]"
+          className="pointer-events-none fixed z-[9999] w-max max-w-[240px] -translate-x-1/2 whitespace-normal rounded-lg border border-popover-edge bg-popover px-2.5 py-1.5 text-xs font-normal leading-snug text-ink shadow-[0_8px_24px_#00000080]"
+          style={{ top: tooltipPosition.top, left: tooltipPosition.left }}
         >
           {warning}
-        </span>
+        </div>
       )}
     </span>
   );
@@ -322,10 +347,10 @@ function AboutLauncher({
   return <section className={`${surface} divide-y divide-edge`} aria-labelledby="about-title">
     <h2 id="about-title" className="px-4 py-3 text-[15px]">О лаунчере</h2>
     <div className="flex flex-wrap items-center gap-3 p-4">
-      <span className="grid size-11 shrink-0 place-items-center rounded-[9px] border border-accent/25 bg-accent/14 text-warm"><Icon name="cube" size={26}/></span>
+      <span className="grid size-11 shrink-0 place-items-center rounded-[9px] border border-accent/25 bg-accent/14 text-warm"><div style={{ backgroundColor: 'var(--color-accent)', WebkitMaskImage: `url(${lv2Logo})`, maskImage: `url(${lv2Logo})`, WebkitMaskSize: 'contain', maskSize: 'contain', WebkitMaskRepeat: 'no-repeat', maskRepeat: 'no-repeat', WebkitMaskPosition: 'center', maskPosition: 'center' }} className="size-6" /></span>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2"><h3 className="text-base">LVLauncher</h3><span className={`${tag} font-mono`}>{versionLabel} · Stable</span></div>
-        <p className="mt-1 text-sm text-muted">Десктопный лаунчер Minecraft на Tauri v2</p>
+        <p className="mt-1 text-sm text-muted">Лаунчер от Eeqzy, в нем сваги передоз.</p>
       </div>
     </div>
     <div className="space-y-2 px-4 py-3">
@@ -612,6 +637,7 @@ export default function App() {
   const [msClientId, setMsClientId] = useState("");
   const [msCustomClientOpen, setMsCustomClientOpen] = useState(false);
   const [msAuthBusy, setMsAuthBusy] = useState(false);
+  const [msAuthCallback, setMsAuthCallback] = useState<{ success: boolean; message?: string } | null>(null);
 
   // Download & launch progress
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
@@ -1332,26 +1358,6 @@ export default function App() {
     }
   }
 
-  async function handleStartMicrosoftAuth() {
-    setMsAuthBusy(true);
-    setAccountOpen(false);
-    try {
-      const account = await startMicrosoftOauth(msClientId.trim() || null);
-      const cfg = await loadConfig();
-      setAccounts(cfg.accounts);
-      setActiveUuid(account.uuid);
-      setAccountView("list");
-      setNotice(`Вы вошли как ${account.username}.`);
-      writeLog("INFO", `Microsoft OAuth: вход выполнен (${account.username}).`);
-    } catch (e) {
-      const msg = String(e);
-      writeLog("ERROR", `Ошибка Microsoft OAuth: ${msg}`);
-      setNotice(`Ошибка входа Microsoft: ${msg}`);
-    } finally {
-      setMsAuthBusy(false);
-    }
-  }
-
   async function handleSwitchAccount(uuid: string) {
     try {
       const cfg = await setActiveAccount(uuid);
@@ -1369,6 +1375,42 @@ export default function App() {
       setActiveUuid(cfg.active_account_uuid);
     } catch (e) {
       setNotice(`Ошибка удаления аккаунта: ${String(e)}`);
+    }
+  }
+
+  async function handleStartMicrosoftAuth() {
+    if (!isTauriRuntime()) return;
+    
+    setMsAuthBusy(true);
+    setMsAuthCallback(null);
+    
+    try {
+      const result = await startMicrosoftOauth(msClientId || undefined);
+      if (result.success) {
+        setMsAuthCallback({ success: true, message: "Авторизация Microsoft успешна. Идет вход в Minecraft..." });
+        
+        // Wait a bit for the auth to complete and then check for account
+        setTimeout(async () => {
+          try {
+            const cfg = await getActiveAccount();
+            if (cfg.active_account_uuid) {
+              setAccounts(cfg.accounts);
+              setActiveUuid(cfg.active_account_uuid);
+              setMsAuthCallback({ success: true, message: "Вход в Minecraft успешен!" });
+            } else {
+              setMsAuthCallback({ success: false, message: "Не удалось получить аккаунт. Пожалуйста, попробуйте снова." });
+            }
+          } catch (e) {
+            setMsAuthCallback({ success: false, message: `Ошибка получения аккаунта: ${String(e)}` });
+          }
+        }, 2000);
+      } else {
+        setMsAuthCallback({ success: false, message: result.error || "Не удалось начать авторизацию Microsoft." });
+      }
+    } catch (e) {
+      setMsAuthCallback({ success: false, message: `Ошибка авторизации Microsoft: ${String(e)}` });
+    } finally {
+      setMsAuthBusy(false);
     }
   }
 
@@ -1590,6 +1632,11 @@ export default function App() {
                   </form>}
                   {accountView === "microsoft" && <div className="space-y-2 pt-3 text-sm">
                     <p className="text-xs leading-relaxed text-muted">Вход через официальный Client ID Minecraft. Откроется окно авторизации Microsoft — подтвердите вход, и лаунчер получит профиль автоматически.</p>
+                    {msAuthCallback && (
+                      <div className={`text-xs p-2 rounded ${msAuthCallback.success ? 'bg-green/10 text-green' : 'bg-red/10 text-red'}`}>
+                        {msAuthCallback.message}
+                      </div>
+                    )}
                     <button className={`${primary} w-full`} disabled={msAuthBusy} onClick={() => void handleStartMicrosoftAuth()}>{msAuthBusy ? "Ожидание входа…" : "Войти через Microsoft"}</button>
                     <button type="button" className="text-xs text-muted hover:text-ink hover:underline" onClick={() => setMsCustomClientOpen(v => !v)}>
                       {msCustomClientOpen ? "Скрыть свой Client ID" : "Свой Client ID"}
@@ -1862,8 +1909,8 @@ export default function App() {
                   onClick={() => void handleInstallModrinth(installPicker.project, { versionId: v.id })}
                 >
                   <span className="min-w-0">
-                    <strong className="block truncate text-sm">{v.name}</strong>
-                    <span className="block font-mono text-xs text-muted">{v.version_number} · {v.game_versions.slice(0, 4).join(", ")}</span>
+                    <strong className="block truncate text-sm">v{v.version_number}</strong>
+                    <span className="block font-mono text-xs text-muted">{v.game_versions.slice(0, 4).join(", ")}</span>
                   </span>
                   <Icon name="download" size={14}/>
                 </button>

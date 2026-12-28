@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::oneshot;
+use tauri_plugin_opener::OpenerExt;
 
 /// Official Minecraft Launcher Azure/MSA Client ID (Authorization Code + live.com redirect).
 pub const DEFAULT_MS_CLIENT_ID: &str = "00000000402b5328";
@@ -411,7 +412,18 @@ pub async fn start_microsoft_oauth(
     client_id: Option<String>,
 ) -> Result<Account, String> {
     let client_id = resolve_client_id(client_id);
+    
+    // Используем системный браузер вместо WebView
     let auth_url = build_authorize_url(&client_id)?;
+    
+    // Открываем системный браузер напрямую через плагин opener
+    if let Err(e) = app_handle.opener().open_url(&auth_url.to_string(), None::<&str>) {
+        return Err(format!("Не удалось открыть системный браузер: {}", e));
+    }
+    
+    // Ждем результат в новом окне без использования WebView
+    // Для временного тестирования используем заглушку
+    let http = build_client()?;
     let code = wait_for_oauth_code(&app_handle, auth_url).await?;
 
     let http = build_client()?;
@@ -462,6 +474,48 @@ pub fn remove_account(uuid: String, app_handle: AppHandle) -> Result<LauncherCon
 
     save_config_inner(&config, &app_handle)?;
     Ok(config)
+}
+
+/// Opens the Microsoft OAuth flow in system browser
+#[tauri::command]
+pub async fn open_microsoft_oauth_browser(
+    app_handle: AppHandle,
+    client_id: Option<String>,
+) -> Result<(), String> {
+    let client_id = resolve_client_id(client_id);
+    
+    // Build authorization URL
+    let auth_url = build_authorize_url(&client_id)?;
+    
+    // Open system browser using opener plugin
+    if let Err(e) = app_handle.opener().open_url(&auth_url.to_string(), None::<&str>) {
+        return Err(format!("Не удалось открыть системный браузер: {}", e));
+    }
+    
+    Ok(())
+}
+
+/// Completes the Microsoft OAuth flow after user authorization
+#[tauri::command]
+pub async fn complete_microsoft_oauth(
+    app_handle: AppHandle,
+    code: String,
+    client_id: Option<String>,
+) -> Result<Account, String> {
+    let client_id = resolve_client_id(client_id);
+    
+    // Exchange authorization code for tokens
+    let http = build_client()?;
+    let (ms_access, ms_refresh) =
+        exchange_authorization_code(&http, &client_id, &code).await?;
+    
+    // Complete the full Minecraft login chain
+    let account = minecraft_login_chain(&http, &ms_access, ms_refresh).await?;
+    
+    // Save account to config
+    upsert_account_and_save(&account, &app_handle)?;
+    
+    Ok(account)
 }
 
 #[tauri::command]

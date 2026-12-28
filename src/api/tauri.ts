@@ -284,6 +284,24 @@ export async function startMicrosoftOauth(
   });
 }
 
+export async function openMicrosoftOAuthBrowser(
+  clientId?: string | null
+): Promise<void> {
+  return invoke<void>("open_microsoft_oauth_browser", {
+    clientId: clientId?.trim() ? clientId.trim() : null,
+  });
+}
+
+export async function completeMicrosoftOauth(
+  code: string,
+  clientId?: string | null
+): Promise<Account> {
+  return invoke<Account>("complete_microsoft_oauth", {
+    code,
+    clientId: clientId?.trim() ? clientId.trim() : null,
+  });
+}
+
 export async function refreshMicrosoftAccount(
   uuid: string,
   clientId?: string | null
