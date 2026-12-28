@@ -423,7 +423,10 @@ pub fn remove_account(uuid: String, app_handle: AppHandle) -> Result<LauncherCon
 
 fn is_ms_redirect_url(url: &Url) -> bool {
     let host = url.host_str().unwrap_or("");
-    url.scheme() == "https" && (host.eq_ignore_ascii_case("live.com") || host.eq_ignore_ascii_case("www.live.com"))
+    let is_live = host.eq_ignore_ascii_case("https://live.com")
+        || host.eq_ignore_ascii_case("live.com")
+        || host.eq_ignore_ascii_case("www.live.com");
+    url.scheme() == "https" && is_live && url.path().contains("oauth20_desktop.srf")
 }
 
 /// Instant Microsoft OAuth inside an embedded Tauri WebView window.
