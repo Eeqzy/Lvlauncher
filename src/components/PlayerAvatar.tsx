@@ -12,7 +12,7 @@ function SteveHeadSvg({ className }: { className: string }) {
       aria-hidden="true"
       viewBox="0 0 8 8"
       shapeRendering="crispEdges"
-      className={`${className} shrink-0 rounded-full bg-[#3f2a1d]`}
+      className={`${className} shrink-0 rounded-lg bg-[#3f2a1d]`}
     >
       {/* Skin base */}
       <rect width="8" height="8" fill="#c69670" />
@@ -70,7 +70,7 @@ export function PlayerAvatar({ account, className = "size-7" }: PlayerAvatarProp
       alt=""
       src={urls[sourceIndex]}
       onError={() => setSourceIndex((prev) => prev + 1)}
-      className={`${className} shrink-0 rounded-full bg-hover object-cover`}
+      className={`${className} shrink-0 rounded-lg bg-hover object-cover`}
       loading="lazy"
       style={{ imageRendering: "pixelated" }}
     />

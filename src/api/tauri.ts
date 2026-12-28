@@ -150,22 +150,29 @@ export async function getInstalledVersions(
 // Downloader & Loaders
 export async function downloadMinecraftVersion(
   versionId: string,
-  gameDir: string
+  gameDir: string,
+  forceRepair = false
 ): Promise<void> {
-  return invoke<void>("download_minecraft_version", { versionId, gameDir });
+  return invoke<void>("download_minecraft_version", {
+    versionId,
+    gameDir,
+    forceRepair,
+  });
 }
 
 export async function installLoader(
   loader: string,
   mcVersion: string,
   loaderVersion: string,
-  gameDir: string
+  gameDir: string,
+  forceRepair = false
 ): Promise<void> {
   return invoke<void>("install_loader", {
     loader,
     mcVersion,
     loaderVersion,
     gameDir,
+    forceRepair,
   });
 }
 

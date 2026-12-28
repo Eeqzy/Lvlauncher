@@ -22,6 +22,175 @@ fn validate_safe_segment(segment: &str) -> Result<&str, String> {
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+const SHARED_DIRS: &[&str] = &["saves", "resourcepacks", "shaderpacks", "screenshots"];
+const SHARED_FILES: &[&str] = &["options.txt", "servers.dat"];
+
+fn is_link_or_junction(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn create_dir_link(link_path: &Path, target_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_path.to_string_lossy(),
+                &target_path.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| {
+                format!(
+                    "Ошибка создания Junction {:?} -> {:?}: {}",
+                    link_path, target_path, e
+                )
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return Err(format!(
+                "Команда mklink /J завершилась с ошибкой: {} {}",
+                stdout.trim(),
+                stderr.trim()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target_path, link_path).map_err(|e| {
+            format!(
+                "Ошибка создания symlink {:?} -> {:?}: {}",
+                link_path, target_path, e
+            )
+        })
+    }
+}
+
+fn move_dir_contents_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Ошибка создания папки {:?}: {}", dst, e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("Ошибка чтения папки {:?}: {}", src, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Ошибка чтения элемента {:?}: {}", src, e))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() && !is_link_or_junction(&from) {
+            if to.is_dir() {
+                move_dir_contents_recursive(&from, &to)?;
+                let _ = fs::remove_dir(&from);
+            } else if !to.exists() {
+                if fs::rename(&from, &to).is_err() {
+                    move_dir_contents_recursive(&from, &to)?;
+                    let _ = fs::remove_dir_all(&from);
+                }
+            }
+        } else if !to.exists() && fs::rename(&from, &to).is_err() {
+            fs::copy(&from, &to)
+                .map_err(|e| format!("Ошибка копирования {:?} -> {:?}: {}", from, to, e))?;
+            let _ = fs::remove_file(&from);
+        }
+    }
+    Ok(())
+}
+
+fn sync_shared_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_exists = src.is_file();
+    let dst_exists = dst.is_file();
+
+    if !src_exists && !dst_exists {
+        return Ok(());
+    }
+
+    if !src_exists && dst_exists {
+        if fs::hard_link(dst, src).is_err() {
+            fs::copy(dst, src)
+                .map_err(|e| format!("Ошибка переноса {:?} -> {:?}: {}", dst, src, e))?;
+        }
+        return Ok(());
+    }
+
+    if src_exists && !dst_exists {
+        if fs::hard_link(src, dst).is_err() {
+            fs::copy(src, dst)
+                .map_err(|e| format!("Ошибка копирования {:?} -> {:?}: {}", src, dst, e))?;
+        }
+        return Ok(());
+    }
+
+    // Both exist: keep the newer one in sync across game_dir and instance_dir
+    let src_mod = fs::metadata(src).and_then(|m| m.modified()).ok();
+    let dst_mod = fs::metadata(dst).and_then(|m| m.modified()).ok();
+    if let (Some(sm), Some(dm)) = (src_mod, dst_mod) {
+        if dm > sm {
+            let _ = fs::copy(dst, src);
+        } else if sm > dm {
+            let _ = fs::copy(src, dst);
+        }
+    }
+    Ok(())
+}
+
+fn sync_shared_instance_data(game_dir: &Path, instance_dir: &Path) -> Result<(), String> {
+    let same_dir = match (fs::canonicalize(game_dir), fs::canonicalize(instance_dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => game_dir == instance_dir,
+    };
+    if same_dir {
+        return Ok(());
+    }
+
+    for folder in SHARED_DIRS {
+        let target_dir = game_dir.join(folder);
+        let link_path = instance_dir.join(folder);
+
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("Ошибка создания общей папки {:?}: {}", target_dir, e))?;
+
+        if is_link_or_junction(&link_path) {
+            continue;
+        }
+
+        if link_path.exists() {
+            if link_path.is_dir() {
+                move_dir_contents_recursive(&link_path, &target_dir)?;
+                fs::remove_dir_all(&link_path)
+                    .map_err(|e| format!("Ошибка удаления старой папки {:?}: {}", link_path, e))?;
+            } else {
+                continue;
+            }
+        }
+
+        create_dir_link(&link_path, &target_dir)?;
+    }
+
+    for file_name in SHARED_FILES {
+        let src = game_dir.join(file_name);
+        let dst = instance_dir.join(file_name);
+        sync_shared_file(&src, &dst)?;
+    }
+
+    Ok(())
+}
+
 struct MergedProfile {
     main_class: String,
     libraries: Vec<Value>,
@@ -489,6 +658,7 @@ pub async fn launch_minecraft(
             let path = PathBuf::from(dir);
             fs::create_dir_all(&path)
                 .map_err(|e| format!("Ошибка создания папки сборки {:?}: {}", path, e))?;
+            sync_shared_instance_data(&game_path, &path)?;
             path
         }
         None => game_path.clone(),

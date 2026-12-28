@@ -915,7 +915,7 @@ export default function App() {
       if (manual) setNotice("Проверка обновлений доступна только в собранном приложении.");
       return;
     }
-    setUpdateStatus("checking");
+    if (manual) setUpdateStatus("checking");
     try {
       const update = await check();
       if (update) {
@@ -927,13 +927,17 @@ export default function App() {
       } else {
         pendingUpdateRef.current = null;
         setUpdateInfo(null);
-        setUpdateStatus("current");
-        if (manual) setNotice("У вас установлена последняя версия.");
+        if (manual) {
+          setUpdateStatus("current");
+          setNotice("У вас установлена последняя версия.");
+        }
       }
     } catch (e) {
-      setUpdateStatus("error");
-      writeLog("WARN", `Ошибка проверки обновлений: ${String(e)}`);
-      if (manual) setNotice(`Ошибка проверки обновлений: ${String(e)}`);
+      if (manual) {
+        setUpdateStatus("error");
+        writeLog("WARN", `Ошибка проверки обновлений: ${String(e)}`);
+        setNotice(`Ошибка проверки обновлений: ${String(e)}`);
+      }
     }
   }, [writeLog]);
 
@@ -968,12 +972,12 @@ export default function App() {
     }
   }, [writeLog]);
 
-  // Background update check after hydration
+  // Silent background update check on app mount
   useEffect(() => {
-    if (!hydrated || !isTauriRuntime()) return;
+    if (!isTauriRuntime()) return;
     const timer = window.setTimeout(() => { void runUpdateCheck(false); }, 1500);
     return () => clearTimeout(timer);
-  }, [hydrated, runUpdateCheck]);
+  }, [runUpdateCheck]);
 
   // Persist settings changes automatically after hydration
   useEffect(() => {

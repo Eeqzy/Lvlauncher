@@ -433,14 +433,136 @@ pub fn get_installed_versions(game_dir: String) -> Result<Vec<String>, String> {
     Ok(installed)
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct VerifiedMarker {
+    version: String,
+    libraries: usize,
+    #[serde(default)]
+    assets: Option<usize>,
+}
+
+fn verified_marker_path(game_path: &Path, version_id: &str) -> PathBuf {
+    game_path.join("versions").join(version_id).join(".verified")
+}
+
+fn write_verified_marker(
+    game_path: &Path,
+    version_id: &str,
+    libraries: usize,
+    assets: Option<usize>,
+) {
+    let marker = VerifiedMarker {
+        version: version_id.to_string(),
+        libraries,
+        assets,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&marker) {
+        let _ = fs::write(verified_marker_path(game_path, version_id), bytes);
+    }
+}
+
+fn read_profile_library_count(game_path: &Path, version_id: &str) -> usize {
+    let json_path = game_path
+        .join("versions")
+        .join(version_id)
+        .join(format!("{}.json", version_id));
+    fs::read_to_string(&json_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|json| {
+            json.get("libraries")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+        })
+        .unwrap_or(0)
+}
+
+fn is_version_verified(game_path: &Path, version_id: &str, require_jar: bool) -> bool {
+    let version_dir = game_path.join("versions").join(version_id);
+    let json_path = version_dir.join(format!("{}.json", version_id));
+    let marker_path = verified_marker_path(game_path, version_id);
+
+    if !json_path.is_file() || !marker_path.is_file() {
+        return false;
+    }
+    if require_jar && !version_dir.join(format!("{}.jar", version_id)).is_file() {
+        return false;
+    }
+
+    let Ok(marker_raw) = fs::read_to_string(&marker_path) else {
+        return false;
+    };
+    let Ok(marker) = serde_json::from_str::<VerifiedMarker>(&marker_raw) else {
+        return false;
+    };
+    if marker.version != version_id {
+        return false;
+    }
+
+    let Ok(json_raw) = fs::read_to_string(&json_path) else {
+        return false;
+    };
+    let Ok(version_json) = serde_json::from_str::<Value>(&json_raw) else {
+        return false;
+    };
+    let lib_count = version_json
+        .get("libraries")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if marker.libraries != lib_count {
+        return false;
+    }
+
+    if marker.assets.is_some() {
+        if let Some(index_id) = version_json
+            .get("assetIndex")
+            .and_then(|a| a.get("id"))
+            .and_then(|v| v.as_str())
+        {
+            let index_path = game_path
+                .join("assets")
+                .join("indexes")
+                .join(format!("{}.json", index_id));
+            if !index_path.is_file() {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn expected_loader_profile_id(
+    loader: &str,
+    mc_version: &str,
+    loader_version: &str,
+) -> Option<String> {
+    match loader {
+        "fabric" => Some(format!("fabric-loader-{}-{}", loader_version, mc_version)),
+        "quilt" => Some(format!("quilt-loader-{}-{}", loader_version, mc_version)),
+        "forge" => Some(format!("{}-forge-{}", mc_version, loader_version)),
+        "neoforge" => Some(format!("neoforge-{}", loader_version)),
+        "optifine" => Some(format!("{}-OptiFine_{}", mc_version, loader_version)),
+        _ => None,
+    }
+}
+
 #[tauri::command]
 pub async fn download_minecraft_version(
     version_id: String,
     game_dir: String,
+    force_repair: Option<bool>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
-    let client = build_client()?;
     let game_path = PathBuf::from(&game_dir);
+
+    if !force_repair.unwrap_or(false) && is_version_verified(&game_path, &version_id, true) {
+        emit_progress(&app_handle, "done", &version_id, 1, 1);
+        return Ok(());
+    }
+
+    let client = build_client()?;
 
     emit_progress(&app_handle, "manifest", "version_manifest_v2.json", 0, 1);
     let manifest: VersionManifest = client
@@ -498,12 +620,18 @@ pub async fn download_minecraft_version(
     }
 
     // Libraries + natives
+    let lib_count = version_json
+        .get("libraries")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
     if let Some(libraries) = version_json.get("libraries").and_then(|v| v.as_array()) {
         let lib_tasks = collect_vanilla_library_tasks(libraries, &game_path);
         run_parallel_downloads(&client, lib_tasks, 12, "libraries", &app_handle).await?;
     }
 
     // Asset index
+    let mut asset_count: Option<usize> = None;
     if let Some(asset_index) = version_json.get("assetIndex") {
         let index_id = asset_index
             .get("id")
@@ -552,9 +680,11 @@ pub async fn download_minecraft_version(
         }
 
         // Parallel assets download with Semaphore(20)
+        asset_count = Some(asset_tasks.len());
         run_parallel_downloads(&client, asset_tasks, 20, "assets", &app_handle).await?;
     }
 
+    write_verified_marker(&game_path, &version_id, lib_count, asset_count);
     emit_progress(&app_handle, "done", &version_id, 1, 1);
     Ok(())
 }
@@ -622,7 +752,13 @@ async fn install_maven_profile_loader(
         }
     }
 
+    let lib_count = profile_json
+        .get("libraries")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
     run_parallel_downloads(client, tasks, 12, &format!("{}-libraries", stage), app_handle).await?;
+    write_verified_marker(game_path, profile_id, lib_count, None);
     emit_progress(app_handle, "done", profile_id, 1, 1);
     Ok(())
 }
@@ -682,12 +818,26 @@ pub async fn install_loader(
     mc_version: String,
     loader_version: String,
     game_dir: String,
+    force_repair: Option<bool>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
-    let client = build_client()?;
     let game_path = PathBuf::from(&game_dir);
+    let loader_key = loader.to_lowercase();
 
-    match loader.to_lowercase().as_str() {
+    if !force_repair.unwrap_or(false) {
+        if let Some(expected_id) =
+            expected_loader_profile_id(&loader_key, &mc_version, &loader_version)
+        {
+            if is_version_verified(&game_path, &expected_id, false) {
+                emit_progress(&app_handle, "done", &expected_id, 1, 1);
+                return Ok(());
+            }
+        }
+    }
+
+    let client = build_client()?;
+
+    match loader_key.as_str() {
         "fabric" => {
             let url = format!(
                 "https://meta.fabricmc.net/v2/versions/loader/{}/{}/profile/json",
@@ -728,6 +878,9 @@ pub async fn install_loader(
             emit_progress(&app_handle, "forge", &file_name, 0, 1);
             download_file_verified(&client, &url, &installer_path, None, None).await?;
             run_java_installer(&installer_path, &game_path, &app_handle, "forge").await?;
+            let profile_id = format!("{}-forge-{}", mc_version, loader_version);
+            let lib_count = read_profile_library_count(&game_path, &profile_id);
+            write_verified_marker(&game_path, &profile_id, lib_count, None);
             emit_progress(&app_handle, "done", &file_name, 1, 1);
             Ok(())
         }
@@ -741,6 +894,9 @@ pub async fn install_loader(
             emit_progress(&app_handle, "neoforge", &file_name, 0, 1);
             download_file_verified(&client, &url, &installer_path, None, None).await?;
             run_java_installer(&installer_path, &game_path, &app_handle, "neoforge").await?;
+            let profile_id = format!("neoforge-{}", loader_version);
+            let lib_count = read_profile_library_count(&game_path, &profile_id);
+            write_verified_marker(&game_path, &profile_id, lib_count, None);
             emit_progress(&app_handle, "done", &file_name, 1, 1);
             Ok(())
         }
@@ -807,6 +963,7 @@ pub async fn install_loader(
             fs::write(&profile_path, bytes)
                 .map_err(|e| format!("Ошибка записи профиля OptiFine: {}", e))?;
 
+            write_verified_marker(&game_path, &profile_id, 1, None);
             emit_progress(&app_handle, "done", &profile_id, 2, 2);
             Ok(())
         }
