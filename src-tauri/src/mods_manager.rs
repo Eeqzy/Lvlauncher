@@ -2,8 +2,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path};
 use zip::ZipArchive;
+
+fn validate_safe_filename(file_name: &str) -> Result<&str, String> {
+    let path = Path::new(file_name);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(file_name),
+        _ => Err(format!("Некорректное имя файла мода: {}", file_name)),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModInfo {
@@ -99,6 +108,7 @@ pub fn get_installed_mods(
 
 #[tauri::command]
 pub fn toggle_mod(game_dir: String, file_name: String) -> Result<bool, String> {
+    validate_safe_filename(&file_name)?;
     let mods_dir = Path::new(&game_dir).join("mods");
     let current_path = mods_dir.join(&file_name);
 
@@ -123,6 +133,7 @@ pub fn toggle_mod(game_dir: String, file_name: String) -> Result<bool, String> {
 
 #[tauri::command]
 pub fn delete_mod(game_dir: String, file_name: String) -> Result<(), String> {
+    validate_safe_filename(&file_name)?;
     let target = Path::new(&game_dir).join("mods").join(&file_name);
     if !target.is_file() {
         return Err(format!("Файл мода не найден: {}", file_name));

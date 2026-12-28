@@ -4,9 +4,18 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::pin::Pin;
 use tauri::{AppHandle, Emitter};
+
+fn validate_safe_filename(file_name: &str) -> Result<&str, String> {
+    let path = Path::new(file_name);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(file_name),
+        _ => Err(format!("Небезопасное имя файла в ответе Modrinth: {}", file_name)),
+    }
+}
 
 const MODRINTH_API_BASE: &str = "https://api.modrinth.com/v2";
 
@@ -343,7 +352,8 @@ fn install_project_recursive<'a>(
             .or_else(|| chosen.files.first())
             .ok_or_else(|| format!("У проекта {} отсутствует файл", project_id))?;
 
-        let dest = target_dir.join(&file.filename);
+        let safe_name = validate_safe_filename(&file.filename)?;
+        let dest = target_dir.join(safe_name);
         let step_num = installed.len() + 1;
         emit_mod_progress(
             app_handle,

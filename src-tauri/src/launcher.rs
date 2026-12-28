@@ -3,12 +3,21 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use zip::ZipArchive;
+
+fn validate_safe_segment(segment: &str) -> Result<&str, String> {
+    let path = Path::new(segment);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(segment),
+        _ => Err(format!("Небезопасный идентификатор пути: {}", segment)),
+    }
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -29,6 +38,7 @@ fn load_and_merge_profile(
     game_dir: &Path,
     visited: &mut HashSet<String>,
 ) -> Result<MergedProfile, String> {
+    validate_safe_segment(version_id)?;
     if !visited.insert(version_id.to_string()) {
         return Err(format!("Обнаружена циклическая зависимость inheritsFrom: {}", version_id));
     }
@@ -241,7 +251,14 @@ fn extract_natives(
             let out_name = Path::new(&name)
                 .file_name()
                 .ok_or_else(|| format!("Некорректное имя файла в архиве: {}", name))?;
+            let out_name_str = out_name
+                .to_str()
+                .ok_or_else(|| format!("Некорректная кодировка имени файла: {}", name))?;
+            validate_safe_segment(out_name_str)?;
             let out_path = natives_dir.join(out_name);
+            if !out_path.starts_with(natives_dir) {
+                return Err(format!("Обнаружена попытка Zip Slip: {}", name));
+            }
             let mut out_file = File::create(&out_path)
                 .map_err(|e| format!("Ошибка создания {:?}: {}", out_path, e))?;
             io::copy(&mut entry, &mut out_file)

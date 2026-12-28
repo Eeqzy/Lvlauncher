@@ -3,10 +3,8 @@ use md5::{Digest, Md5};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
-use tokio::sync::oneshot;
+use tauri::{AppHandle, Url};
 use tauri_plugin_opener::OpenerExt;
 
 /// Official Minecraft Launcher Azure/MSA Client ID (Authorization Code + live.com redirect).
@@ -21,8 +19,6 @@ const XBL_AUTH_URL: &str = "https://user.auth.xboxlive.com/user/authenticate";
 const XSTS_AUTH_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
 const MC_LOGIN_URL: &str = "https://api.minecraftservices.com/authentication/login_with_xbox";
 const MC_PROFILE_URL: &str = "https://api.minecraftservices.com/minecraft/profile";
-
-const OAUTH_WINDOW_LABEL: &str = "ms-oauth";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -73,6 +69,7 @@ struct McProfileResponse {
 fn build_client() -> Result<Client, String> {
     Client::builder()
         .user_agent("LVLauncher/1.0")
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("Ошибка создания HTTP-клиента: {}", e))
 }
@@ -130,35 +127,60 @@ fn build_authorize_url(client_id: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn extract_oauth_result(url: &Url) -> Option<Result<String, String>> {
-    if !url.as_str().starts_with(MS_REDIRECT_URI) {
-        return None;
+fn extract_oauth_code(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Вставьте ссылку после входа или код авторизации Microsoft".to_string());
     }
 
-    let mut code: Option<String> = None;
-    let mut error: Option<String> = None;
-    let mut error_description: Option<String> = None;
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| format!("Некорректный URL авторизации: {}", e))?;
+        let mut code: Option<String> = None;
+        let mut error: Option<String> = None;
+        let mut error_description: Option<String> = None;
 
-    for (key, value) in url.query_pairs() {
-        match key.as_ref() {
-            "code" => code = Some(value.into_owned()),
-            "error" => error = Some(value.into_owned()),
-            "error_description" => error_description = Some(value.into_owned()),
-            _ => {}
+        for (key, value) in parsed.query_pairs() {
+            match key.as_ref() {
+                "code" => code = Some(value.into_owned()),
+                "error" => error = Some(value.into_owned()),
+                "error_description" => error_description = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+
+        if let Some(c) = code.filter(|v| !v.trim().is_empty()) {
+            return Ok(c);
+        }
+        if let Some(err) = error {
+            let desc = error_description.unwrap_or_default();
+            return Err(format!(
+                "Авторизация Microsoft отклонена ({}): {}",
+                err, desc
+            ));
+        }
+        return Err("В ссылке не найден параметр code=".to_string());
+    }
+
+    if trimmed.contains("code=") {
+        let fake_url = format!("https://login.live.com/oauth20_desktop.srf?{}", trimmed.trim_start_matches('?'));
+        if let Ok(parsed) = Url::parse(&fake_url) {
+            for (key, value) in parsed.query_pairs() {
+                if key == "code" && !value.trim().is_empty() {
+                    return Ok(value.into_owned());
+                }
+            }
         }
     }
 
-    if let Some(code) = code {
-        return Some(Ok(code));
+    Ok(trimmed.to_string())
+}
+
+fn validate_external_url(url: &Url) -> Result<(), String> {
+    match url.scheme() {
+        "https" | "http" => Ok(()),
+        other => Err(format!("Запрещённая схема URL: {}", other)),
     }
-    if let Some(err) = error {
-        let desc = error_description.unwrap_or_default();
-        return Some(Err(format!(
-            "Авторизация Microsoft отклонена ({}): {}",
-            err, desc
-        )));
-    }
-    None
 }
 
 async fn exchange_authorization_code(
@@ -168,11 +190,13 @@ async fn exchange_authorization_code(
 ) -> Result<(String, Option<String>), String> {
     let token_resp: MsTokenResponse = client
         .post(MS_TOKEN_URL)
+        .header(reqwest::header::ACCEPT, "application/json")
         .form(&[
             ("grant_type", "authorization_code"),
             ("client_id", client_id),
             ("code", code),
             ("redirect_uri", MS_REDIRECT_URI),
+            ("scope", MS_SCOPE),
         ])
         .send()
         .await
@@ -197,10 +221,13 @@ async fn refresh_ms_token(
 ) -> Result<(String, Option<String>), String> {
     let token_resp: MsTokenResponse = client
         .post(MS_TOKEN_URL)
+        .header(reqwest::header::ACCEPT, "application/json")
         .form(&[
             ("grant_type", "refresh_token"),
             ("client_id", client_id),
             ("refresh_token", refresh_token),
+            ("redirect_uri", MS_REDIRECT_URI),
+            ("scope", MS_SCOPE),
         ])
         .send()
         .await
@@ -324,72 +351,16 @@ async fn minecraft_login_chain(
     })
 }
 
-async fn wait_for_oauth_code(app: &AppHandle, auth_url: Url) -> Result<String, String> {
-    if let Some(existing) = app.get_webview_window(OAUTH_WINDOW_LABEL) {
-        let _ = existing.destroy();
-    }
-
-    let (tx, rx) = oneshot::channel::<Result<String, String>>();
-    let tx = Arc::new(Mutex::new(Some(tx)));
-    let tx_nav = tx.clone();
-    let app_nav = app.clone();
-
-    WebviewWindowBuilder::new(app, OAUTH_WINDOW_LABEL, WebviewUrl::External(auth_url))
-        .title("Вход Microsoft — LVLauncher")
-        .inner_size(520.0, 720.0)
-        .center()
-        .focused(true)
-        .on_navigation(move |url| {
-            if let Some(result) = extract_oauth_result(url) {
-                if let Ok(mut guard) = tx_nav.lock() {
-                    if let Some(sender) = guard.take() {
-                        let _ = sender.send(result);
-                    }
-                }
-                if let Some(window) = app_nav.get_webview_window(OAUTH_WINDOW_LABEL) {
-                    let _ = window.close();
-                }
-                return false;
-            }
-            true
-        })
-        .build()
-        .map_err(|e| format!("Не удалось открыть окно входа Microsoft: {}", e))?;
-
-    let app_close = app.clone();
-    let tx_close = tx.clone();
-    if let Some(window) = app.get_webview_window(OAUTH_WINDOW_LABEL) {
-        let _ = window.on_window_event(move |event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                if let Ok(mut guard) = tx_close.lock() {
-                    if let Some(sender) = guard.take() {
-                        let _ = sender.send(Err(
-                            "Окно входа Microsoft закрыто до завершения авторизации".to_string(),
-                        ));
-                    }
-                }
-                let _ = app_close;
-            }
-        });
-    }
-
-    match tokio::time::timeout(Duration::from_secs(600), rx).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err("Канал авторизации Microsoft прерван".to_string()),
-        Err(_) => {
-            if let Some(window) = app.get_webview_window(OAUTH_WINDOW_LABEL) {
-                let _ = window.close();
-            }
-            Err("Истекло время ожидания входа Microsoft".to_string())
-        }
-    }
-}
-
 #[tauri::command]
 pub fn add_offline_account(username: String, app_handle: AppHandle) -> Result<Account, String> {
     let trimmed = username.trim();
     if trimmed.is_empty() {
         return Err("Имя пользователя не может быть пустым".to_string());
+    }
+    if !(3..=16).contains(&trimmed.len())
+        || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err("Никнейм должен содержать от 3 до 16 латинских букв, цифр или _".to_string());
     }
 
     let account = Account {
@@ -400,36 +371,6 @@ pub fn add_offline_account(username: String, app_handle: AppHandle) -> Result<Ac
         account_type: "offline".to_string(),
     };
 
-    upsert_account_and_save(&account, &app_handle)?;
-    Ok(account)
-}
-
-/// Opens a Microsoft login WebviewWindow (Authorization Code Flow) and completes the full
-/// MSA → Xbox Live → XSTS → Minecraft Services chain.
-#[tauri::command]
-pub async fn start_microsoft_oauth(
-    app_handle: AppHandle,
-    client_id: Option<String>,
-) -> Result<Account, String> {
-    let client_id = resolve_client_id(client_id);
-    
-    // Используем системный браузер вместо WebView
-    let auth_url = build_authorize_url(&client_id)?;
-    
-    // Открываем системный браузер напрямую через плагин opener
-    if let Err(e) = app_handle.opener().open_url(&auth_url.to_string(), None::<&str>) {
-        return Err(format!("Не удалось открыть системный браузер: {}", e));
-    }
-    
-    // Ждем результат в новом окне без использования WebView
-    // Для временного тестирования используем заглушку
-    let http = build_client()?;
-    let code = wait_for_oauth_code(&app_handle, auth_url).await?;
-
-    let http = build_client()?;
-    let (ms_access, ms_refresh) =
-        exchange_authorization_code(&http, &client_id, &code).await?;
-    let account = minecraft_login_chain(&http, &ms_access, ms_refresh).await?;
     upsert_account_and_save(&account, &app_handle)?;
     Ok(account)
 }
@@ -483,19 +424,17 @@ pub async fn open_microsoft_oauth_browser(
     client_id: Option<String>,
 ) -> Result<(), String> {
     let client_id = resolve_client_id(client_id);
-    
-    // Build authorization URL
     let auth_url = build_authorize_url(&client_id)?;
-    
-    // Open system browser using opener plugin
-    if let Err(e) = app_handle.opener().open_url(&auth_url.to_string(), None::<&str>) {
+    validate_external_url(&auth_url)?;
+
+    if let Err(e) = app_handle.opener().open_url(auth_url.as_str(), None::<&str>) {
         return Err(format!("Не удалось открыть системный браузер: {}", e));
     }
-    
+
     Ok(())
 }
 
-/// Completes the Microsoft OAuth flow after user authorization
+/// Completes the Microsoft OAuth flow after user authorization (accepts redirect URL or raw code)
 #[tauri::command]
 pub async fn complete_microsoft_oauth(
     app_handle: AppHandle,
@@ -503,18 +442,14 @@ pub async fn complete_microsoft_oauth(
     client_id: Option<String>,
 ) -> Result<Account, String> {
     let client_id = resolve_client_id(client_id);
-    
-    // Exchange authorization code for tokens
+    let auth_code = extract_oauth_code(&code)?;
+
     let http = build_client()?;
     let (ms_access, ms_refresh) =
-        exchange_authorization_code(&http, &client_id, &code).await?;
-    
-    // Complete the full Minecraft login chain
+        exchange_authorization_code(&http, &client_id, &auth_code).await?;
     let account = minecraft_login_chain(&http, &ms_access, ms_refresh).await?;
-    
-    // Save account to config
     upsert_account_and_save(&account, &app_handle)?;
-    
+
     Ok(account)
 }
 

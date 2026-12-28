@@ -1,41 +1,78 @@
-import { useState, useEffect } from 'react';
-import type { BackendAccount } from '../api/tauri';
+import { useEffect, useState } from "react";
+import type { Account } from "../api/tauri";
 
 interface PlayerAvatarProps {
-  account?: BackendAccount | null;
+  account?: Account | null;
   className?: string;
 }
 
-const STEVE_AVATAR = "data:image/svg+xml;utf8," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8" shape-rendering="crispEdges"><path fill="#6a4938" d="M0 0h8v8H0z"/><path fill="#c69670" d="M1 2h6v6H1z"/><path fill="#8f5d45" d="M1 6h6v2H1z"/><path fill="#4c342c" d="M0 0h8v2H0zM0 2h2v1H0zM6 2h2v1H6z"/><path fill="#e6d3b8" d="M1 4h2v1H1zM5 4h2v1H5z"/><path fill="#514466" d="M2 4h1v1H2zM5 4h1v1H5z"/><path fill="#583b32" d="M3 6h2v1H3z"/></svg>`);
+function SteveHeadSvg({ className }: { className: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 8 8"
+      shapeRendering="crispEdges"
+      className={`${className} shrink-0 rounded-full bg-[#3f2a1d]`}
+    >
+      {/* Skin base */}
+      <rect width="8" height="8" fill="#c69670" />
+      {/* Hair */}
+      <rect x="0" y="0" width="8" height="2" fill="#4a3121" />
+      <rect x="0" y="2" width="1" height="1" fill="#4a3121" />
+      <rect x="7" y="2" width="1" height="1" fill="#4a3121" />
+      {/* Subtle shading on forehead/cheeks */}
+      <rect x="1" y="2" width="6" height="1" fill="#b98660" />
+      {/* Eyes */}
+      <rect x="1" y="4" width="1" height="1" fill="#ffffff" />
+      <rect x="2" y="4" width="1" height="1" fill="#493b78" />
+      <rect x="5" y="4" width="1" height="1" fill="#493b78" />
+      <rect x="6" y="4" width="1" height="1" fill="#ffffff" />
+      {/* Nose */}
+      <rect x="3" y="5" width="2" height="1" fill="#9a684a" />
+      {/* Mouth / Beard */}
+      <rect x="2" y="6" width="1" height="1" fill="#6b4028" />
+      <rect x="3" y="6" width="2" height="1" fill="#8b5539" />
+      <rect x="5" y="6" width="1" height="1" fill="#6b4028" />
+      <rect x="2" y="7" width="4" height="1" fill="#6b4028" />
+    </svg>
+  );
+}
 
-function skinUrl(uuid: string, size = 64): string {
+function getAvatarUrls(uuid: string): string[] {
   const clean = uuid.replace(/-/g, "").toLowerCase();
-  return `https://mc-heads.net/avatar/${clean}/${size}`;
+  if (!clean) return [];
+  return [
+    `https://minotar.net/avatar/${clean}/64.png`,
+    `https://mc-heads.net/avatar/${clean}/64`,
+  ];
 }
 
 export function PlayerAvatar({ account, className = "size-7" }: PlayerAvatarProps) {
   const isMs = account?.account_type === "microsoft" && !!account.uuid;
-  
-  // Default to STEVE avatar for offline accounts or when no UUID
-  const [src, setSrc] = useState(isMs ? skinUrl(account!.uuid) : STEVE_AVATAR);
-  
+  const [sourceIndex, setSourceIndex] = useState(0);
+
   useEffect(() => {
-    if (isMs && account?.uuid) {
-      setSrc(skinUrl(account.uuid));
-    } else {
-      setSrc(STEVE_AVATAR);
-    }
+    setSourceIndex(0);
   }, [isMs, account?.uuid]);
-  
+
+  if (!isMs || !account?.uuid) {
+    return <SteveHeadSvg className={className} />;
+  }
+
+  const urls = getAvatarUrls(account.uuid);
+  if (sourceIndex >= urls.length) {
+    return <SteveHeadSvg className={className} />;
+  }
+
   return (
-    <img 
-      aria-hidden="true" 
-      alt="" 
-      src={src} 
-      onError={() => setSrc(STEVE_AVATAR)} 
-      className={`${className} shrink-0 rounded-full bg-hover object-cover`} 
+    <img
+      aria-hidden="true"
+      alt=""
+      src={urls[sourceIndex]}
+      onError={() => setSourceIndex((prev) => prev + 1)}
+      className={`${className} shrink-0 rounded-full bg-hover object-cover`}
       loading="lazy"
-      style={{ imageRendering: 'pixelated' }}
+      style={{ imageRendering: "pixelated" }}
     />
   );
 }

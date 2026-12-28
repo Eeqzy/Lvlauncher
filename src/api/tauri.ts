@@ -110,6 +110,9 @@ export interface LauncherConfig {
   close_on_launch: boolean;
   instances?: InstanceProfile[];
   active_instance_id?: string | null;
+  theme?: "dark" | "light";
+  accent_color?: string;
+  snowfall?: boolean;
 }
 
 export const DEFAULT_MS_CLIENT_ID = "00000000402b5328";
@@ -274,14 +277,6 @@ export async function saveConfig(config: LauncherConfig): Promise<void> {
 // Auth
 export async function addOfflineAccount(username: string): Promise<Account> {
   return invoke<Account>("add_offline_account", { username });
-}
-
-export async function startMicrosoftOauth(
-  clientId?: string | null
-): Promise<Account> {
-  return invoke<Account>("start_microsoft_oauth", {
-    clientId: clientId?.trim() ? clientId.trim() : null,
-  });
 }
 
 export async function openMicrosoftOAuthBrowser(

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { CSSProperties, FormEvent, ReactNode } from "react";
-import lv2Logo from './assets/lv2.png';
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
@@ -8,6 +8,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import {
   addOfflineAccount,
   closeLauncherWindow,
+  completeMicrosoftOauth,
   deleteMod,
   downloadMinecraftVersion,
   findJavaInstallations,
@@ -28,6 +29,7 @@ import {
   onDownloadProgress,
   onGameLog,
   openGameFolder,
+  openMicrosoftOAuthBrowser,
   pickFolder,
   pickJavaFile,
   pickModFiles,
@@ -49,6 +51,7 @@ import {
   type ModrinthProjectDetail,
   type ModrinthVersionInfo,
 } from "./api/tauri";
+import { AccentLogo } from "./components/AccentLogo";
 import { PlayerAvatar } from "./components/PlayerAvatar";
 
 const glyphs = {
@@ -116,11 +119,36 @@ const accents = [
   ["Янтарный", "#D96B27"], ["Изумрудный", "#28B986"], ["Небесный", "#38A9E5"], ["Фиолетовый", "#9B79E9"], ["Малиновый", "#DF5275"],
 ] as const;
 const fallbackReleases = ["1.21.4", "1.21.3", "1.21.1", "1.20.6", "1.20.4", "1.20.1", "1.19.4", "1.18.2"];
-const STEVE_AVATAR = "data:image/svg+xml;utf8," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8" shape-rendering="crispEdges"><path fill="#6a4938" d="M0 0h8v8H0z"/><path fill="#c69670" d="M1 2h6v6H1z"/><path fill="#8f5d45" d="M1 6h6v2H1z"/><path fill="#4c342c" d="M0 0h8v2H0zM0 2h2v1H0zM6 2h2v1H6z"/><path fill="#e6d3b8" d="M1 4h2v1H1zM5 4h2v1H5z"/><path fill="#514466" d="M2 4h1v1H2zM5 4h1v1H5z"/><path fill="#583b32" d="M3 6h2v1H3z"/></svg>`);
+const STORAGE_THEME_KEY = "lvlauncher.theme";
+const STORAGE_ACCENT_KEY = "lvlauncher.accent";
+const STORAGE_SNOW_KEY = "lvlauncher.snowfall";
 
-function skinUrl(uuid: string, size = 64): string {
-  const clean = uuid.replace(/-/g, "").toLowerCase();
-  return `https://mc-heads.net/avatar/${clean}/${size}`;
+function readInitialTheme(): "dark" | "light" {
+  try {
+    return localStorage.getItem(STORAGE_THEME_KEY) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+function readInitialAccent(): string {
+  try {
+    const saved = localStorage.getItem(STORAGE_ACCENT_KEY);
+    if (saved && /^#[0-9a-f]{6}$/i.test(saved)) return saved.toUpperCase();
+  } catch {
+    // ignore storage errors
+  }
+  return accents[0][1];
+}
+
+function readInitialSnow(): boolean {
+  try {
+    const saved = localStorage.getItem(STORAGE_SNOW_KEY);
+    if (saved === "false") return false;
+  } catch {
+    // ignore storage errors
+  }
+  return true;
 }
 
 function accentTokens(hex: string, light: boolean): CSSProperties {
@@ -235,63 +263,70 @@ function Modal({ title, close, children, consoleMode = false }: { title: string;
   </dialog>;
 }
 
-// Item 2: Custom React tooltip replacing native Windows title="..."
 function CompatibilityBadge({ warning }: { warning: string }) {
   const [visible, setVisible] = useState(false);
-  const [tooltipPosition, setTooltipPosition] = useState({ top: 0, left: 0 });
-  const [tooltipRef, setTooltipRef] = useState<HTMLSpanElement | null>(null);
+  const [position, setPosition] = useState<{ top: number; left: number; below: boolean }>({
+    top: 0,
+    left: 0,
+    below: false,
+  });
+  const triggerRef = useRef<HTMLSpanElement>(null);
+
+  const updatePosition = useCallback(() => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const below = rect.top < 56;
+    const clampedLeft = Math.max(128, Math.min(window.innerWidth - 128, rect.left + rect.width / 2));
+    setPosition({
+      top: below ? rect.bottom + 8 : rect.top - 8,
+      left: clampedLeft,
+      below,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!visible || !warning) return;
+    updatePosition();
+    window.addEventListener("scroll", updatePosition, true);
+    window.addEventListener("resize", updatePosition);
+    return () => {
+      window.removeEventListener("scroll", updatePosition, true);
+      window.removeEventListener("resize", updatePosition);
+    };
+  }, [visible, warning, updatePosition]);
 
   if (!warning) return null;
 
-  // Handle positioning of tooltip using React Portal
-  useEffect(() => {
-    if (visible && tooltipRef) {
-      const rect = tooltipRef.getBoundingClientRect();
-      const tooltipHeight = rect.height;
-      const tooltipWidth = rect.width;
-      
-      // Calculate position to avoid clipping at the top/bottom
-      let top = window.scrollY + rect.top - tooltipHeight - 8;
-      let left = window.scrollX + rect.left + rect.width / 2 - tooltipWidth / 2;
-      
-      // Ensure tooltip stays within viewport
-      if (top < 10) {
-        top = window.scrollY + rect.bottom + 8;
-      }
-      
-      // Adjust for horizontal overflow
-      if (left < 10) {
-        left = 10;
-      } else if (left + tooltipWidth > window.innerWidth - 10) {
-        left = window.innerWidth - tooltipWidth - 10;
-      }
-      
-      setTooltipPosition({ top, left });
-    }
-  }, [visible, tooltipRef]);
-
   return (
-    <span
-      className="relative inline-flex shrink-0 items-center"
-      onMouseEnter={() => setVisible(true)}
-      onMouseLeave={() => setVisible(false)}
-      onFocus={() => setVisible(true)}
-      onBlur={() => setVisible(false)}
-      tabIndex={0}
-      aria-label={warning}
-    >
-      <span className="grid size-4 cursor-help place-items-center rounded-[4px] bg-[#3d2c12] text-xs font-bold text-[#ffd47c]">!</span>
-      {visible && (
-        <div 
-          ref={setTooltipRef}
+    <>
+      <span
+        ref={triggerRef}
+        className="relative inline-flex shrink-0 items-center"
+        onMouseEnter={() => { updatePosition(); setVisible(true); }}
+        onMouseLeave={() => setVisible(false)}
+        onFocus={() => { updatePosition(); setVisible(true); }}
+        onBlur={() => setVisible(false)}
+        tabIndex={0}
+        aria-label={warning}
+      >
+        <span className="grid size-4 cursor-help place-items-center rounded-[4px] bg-[#3d2c12] text-xs font-bold text-[#ffd47c]">!</span>
+      </span>
+      {visible && typeof document !== "undefined" && createPortal(
+        <div
           role="tooltip"
           className="pointer-events-none fixed z-[9999] w-max max-w-[240px] -translate-x-1/2 whitespace-normal rounded-lg border border-popover-edge bg-popover px-2.5 py-1.5 text-xs font-normal leading-snug text-ink shadow-[0_8px_24px_#00000080]"
-          style={{ top: tooltipPosition.top, left: tooltipPosition.left }}
+          style={{
+            top: position.top,
+            left: position.left,
+            transform: position.below ? "translate(-50%, 0)" : "translate(-50%, -100%)",
+          }}
         >
           {warning}
-        </div>
+        </div>,
+        document.body
       )}
-    </span>
+    </>
   );
 }
 
@@ -330,6 +365,7 @@ function Snowfall() {
 
 function AboutLauncher({
   versionLabel,
+  accent,
   status,
   updateInfo,
   updateProgress,
@@ -337,6 +373,7 @@ function AboutLauncher({
   onInstall,
 }: {
   versionLabel: string;
+  accent: string;
   status: UpdateUiStatus;
   updateInfo: { version: string; body: string } | null;
   updateProgress: number;
@@ -344,10 +381,14 @@ function AboutLauncher({
   onInstall: () => void;
 }) {
   const busy = status === "checking" || status === "downloading";
+  const updateAvailable = status === "available" && !!updateInfo;
+  const showCheckButton = !updateAvailable && status !== "downloading";
   return <section className={`${surface} divide-y divide-edge`} aria-labelledby="about-title">
     <h2 id="about-title" className="px-4 py-3 text-[15px]">О лаунчере</h2>
     <div className="flex flex-wrap items-center gap-3 p-4">
-      <span className="grid size-11 shrink-0 place-items-center rounded-[9px] border border-accent/25 bg-accent/14 text-warm"><div style={{ backgroundColor: 'var(--color-accent)', WebkitMaskImage: `url(${lv2Logo})`, maskImage: `url(${lv2Logo})`, WebkitMaskSize: 'contain', maskSize: 'contain', WebkitMaskRepeat: 'no-repeat', maskRepeat: 'no-repeat', WebkitMaskPosition: 'center', maskPosition: 'center' }} className="size-6" /></span>
+      <span className="grid size-11 shrink-0 place-items-center rounded-[9px] border border-accent/25 bg-accent/14 text-warm">
+        <AccentLogo accentColor={accent} className="size-7" />
+      </span>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2"><h3 className="text-base">LVLauncher</h3><span className={`${tag} font-mono`}>{versionLabel} · Stable</span></div>
         <p className="mt-1 text-sm text-muted">Лаунчер от Eeqzy, в нем сваги передоз.</p>
@@ -355,8 +396,10 @@ function AboutLauncher({
     </div>
     <div className="space-y-2 px-4 py-3">
       <div className="flex flex-wrap items-center gap-2">
-        <button className={`${control} min-h-10`} disabled={busy} onClick={onCheck}>Проверить обновления</button>
-        {status === "available" && updateInfo && (
+        {showCheckButton && (
+          <button className={`${control} min-h-10`} disabled={busy} onClick={onCheck}>Проверить обновления</button>
+        )}
+        {updateAvailable && updateInfo && (
           <button className={`${primary} min-h-10`} disabled={busy} onClick={onInstall}>
             Обновить до v{updateInfo.version}
           </button>
@@ -364,7 +407,7 @@ function AboutLauncher({
         <p role="status" className="text-sm text-muted">
           {status === "checking" ? "Проверяем обновления…"
             : status === "downloading" ? `Скачиваем обновление… ${Math.round(updateProgress)}%`
-            : status === "available" && updateInfo ? `Доступна версия v${updateInfo.version}`
+            : updateAvailable && updateInfo ? `Доступна версия v${updateInfo.version}`
             : status === "current" ? "У вас установлена последняя версия."
             : status === "error" ? "Не удалось проверить обновления."
             : `Текущая сборка ${versionLabel}`}
@@ -386,6 +429,7 @@ function AboutLauncher({
 
 function Appearance({ theme, accent, setTheme, setAccent, snow, toggleSnow }: { theme: "dark" | "light"; accent: string; setTheme: (value: "dark" | "light") => void; setAccent: (value: string) => void; snow: boolean; toggleSnow: () => void }) {
   const [hex, setHex] = useState(accent);
+  useEffect(() => { setHex(accent); }, [accent]);
   const validHex = /^#[0-9a-f]{6}$/i.test(hex.trim());
   return <section className={`${surface} divide-y divide-edge`} aria-labelledby="appearance-title">
     <h2 id="appearance-title" className="flex items-center gap-2 px-4 py-3 text-[15px]"><span className="text-muted"><Icon name="gear"/></span>Кастомизация</h2>
@@ -569,9 +613,9 @@ const navigation = [
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>("home");
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
-  const [accent, setAccent] = useState<string>(accents[0][1]);
-  const [snow, setSnow] = useState(true);
+  const [theme, setTheme] = useState<"dark" | "light">(readInitialTheme);
+  const [accent, setAccent] = useState<string>(readInitialAccent);
+  const [snow, setSnow] = useState<boolean>(readInitialSnow);
   const [collapsed, setCollapsed] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 639px)").matches);
   const [starting, setStarting] = useState(true);
   const [hydrated, setHydrated] = useState(false);
@@ -634,10 +678,10 @@ export default function App() {
   const accountTrigger = useRef<HTMLButtonElement>(null);
   const accountAdd = useRef<HTMLButtonElement>(null);
   const [nickname, setNickname] = useState("");
-  const [msClientId, setMsClientId] = useState("");
-  const [msCustomClientOpen, setMsCustomClientOpen] = useState(false);
+  const [msRedirectInput, setMsRedirectInput] = useState("");
   const [msAuthBusy, setMsAuthBusy] = useState(false);
-  const [msAuthCallback, setMsAuthCallback] = useState<{ success: boolean; message?: string } | null>(null);
+  const [msAuthFeedback, setMsAuthFeedback] = useState<{ success: boolean; message: string } | null>(null);
+  const isCompletingRef = useRef(false);
 
   // Download & launch progress
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
@@ -688,13 +732,51 @@ export default function App() {
       close_on_launch: override?.close_on_launch ?? closeOnLaunch,
       instances: nextInstances,
       active_instance_id: nextActiveId,
+      theme: override?.theme ?? theme,
+      accent_color: override?.accent_color ?? accent,
+      snowfall: override?.snowfall ?? snow,
     };
     try {
       await saveConfig(cfg);
     } catch (e) {
       writeLog("ERROR", `Ошибка сохранения конфига: ${String(e)}`);
     }
-  }, [ram, javaPath, gameDir, selectedVersion, selectedLoader, accounts, activeUuid, closeOnLaunch, instances, activeInstanceId, writeLog]);
+  }, [ram, javaPath, gameDir, selectedVersion, selectedLoader, accounts, activeUuid, closeOnLaunch, instances, activeInstanceId, theme, accent, snow, writeLog]);
+
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.style.setProperty("--color-accent", accent);
+    const tokens = accentTokens(accent, theme === "light") as Record<string, string>;
+    if (tokens["--color-warm"]) root.style.setProperty("--color-warm", tokens["--color-warm"]);
+    if (tokens["--color-on-accent"]) root.style.setProperty("--color-on-accent", tokens["--color-on-accent"]);
+    try {
+      localStorage.setItem(STORAGE_THEME_KEY, theme);
+      localStorage.setItem(STORAGE_ACCENT_KEY, accent);
+      localStorage.setItem(STORAGE_SNOW_KEY, String(snow));
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme, accent, snow]);
+
+  const handleSetTheme = useCallback((next: "dark" | "light") => {
+    setTheme(next);
+    void persistConfig({ theme: next });
+  }, [persistConfig]);
+
+  const handleSetAccent = useCallback((next: string) => {
+    const normalized = next.toUpperCase();
+    setAccent(normalized);
+    void persistConfig({ accent_color: normalized });
+  }, [persistConfig]);
+
+  const handleToggleSnow = useCallback(() => {
+    setSnow(prev => {
+      const next = !prev;
+      void persistConfig({ snowfall: next });
+      return next;
+    });
+  }, [persistConfig]);
 
   const updateActiveInstance = useCallback((patch: Partial<InstanceProfile>) => {
     setInstances(prev => prev.map(inst => inst.id === activeInstanceId ? { ...inst, ...patch } : inst));
@@ -747,10 +829,26 @@ export default function App() {
           setAccounts(cfg.accounts);
           setActiveUuid(cfg.active_account_uuid);
           setCloseOnLaunch(cfg.close_on_launch);
+          if (cfg.theme === "light" || cfg.theme === "dark") {
+            setTheme(cfg.theme);
+          }
+          if (cfg.accent_color && /^#[0-9a-f]{6}$/i.test(cfg.accent_color)) {
+            setAccent(cfg.accent_color.toUpperCase());
+          }
+          if (typeof cfg.snowfall === "boolean") {
+            setSnow(cfg.snowfall);
+          }
 
           getInstalledVersions(resolvedDir).then(setInstalledVersions).catch(() => {});
 
-          if (resolvedDir !== cfg.game_dir || resolvedJava !== cfg.java_path || !cfg.instances?.length) {
+          if (
+            resolvedDir !== cfg.game_dir ||
+            resolvedJava !== cfg.java_path ||
+            !cfg.instances?.length ||
+            !cfg.theme ||
+            !cfg.accent_color ||
+            typeof cfg.snowfall !== "boolean"
+          ) {
             await saveConfig({
               ...cfg,
               game_dir: resolvedDir,
@@ -759,6 +857,9 @@ export default function App() {
               selected_loader: resolvedLoader.toLowerCase(),
               instances: loadedInstances,
               active_instance_id: loadedActiveId,
+              theme: cfg.theme === "light" || cfg.theme === "dark" ? cfg.theme : readInitialTheme(),
+              accent_color: cfg.accent_color && /^#[0-9a-f]{6}$/i.test(cfg.accent_color) ? cfg.accent_color.toUpperCase() : readInitialAccent(),
+              snowfall: typeof cfg.snowfall === "boolean" ? cfg.snowfall : readInitialSnow(),
             });
           }
 
@@ -937,6 +1038,7 @@ export default function App() {
   // Item 4: Tauri native drag-and-drop for .jar files
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
 
     getCurrentWindow().onDragDropEvent(async (event) => {
@@ -966,9 +1068,18 @@ export default function App() {
           await refreshInstalledMods();
         }
       }
-    }).then(fn => { unlisten = fn; }).catch(() => {});
+    }).then(fn => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    }).catch(() => {});
 
-    return () => { unlisten?.(); };
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [activeInstanceDir, activeInstance.name, refreshInstalledMods, writeLog]);
 
   // Modrinth search (debounced)
@@ -1378,41 +1489,76 @@ export default function App() {
     }
   }
 
-  async function handleStartMicrosoftAuth() {
-    if (!isTauriRuntime()) return;
-    
-    setMsAuthBusy(true);
-    setMsAuthCallback(null);
-    
+  const handleOpenMicrosoftOAuth = useCallback(async () => {
+    setMsRedirectInput("");
+    setMsAuthFeedback(null);
+    setAccountView("microsoft");
+    if (!isTauriRuntime()) {
+      setMsAuthFeedback({ success: false, message: "Вход Microsoft доступен только в десктопном приложении." });
+      return;
+    }
     try {
-      const result = await startMicrosoftOauth(msClientId || undefined);
-      if (result.success) {
-        setMsAuthCallback({ success: true, message: "Авторизация Microsoft успешна. Идет вход в Minecraft..." });
-        
-        // Wait a bit for the auth to complete and then check for account
-        setTimeout(async () => {
-          try {
-            const cfg = await getActiveAccount();
-            if (cfg.active_account_uuid) {
-              setAccounts(cfg.accounts);
-              setActiveUuid(cfg.active_account_uuid);
-              setMsAuthCallback({ success: true, message: "Вход в Minecraft успешен!" });
-            } else {
-              setMsAuthCallback({ success: false, message: "Не удалось получить аккаунт. Пожалуйста, попробуйте снова." });
-            }
-          } catch (e) {
-            setMsAuthCallback({ success: false, message: `Ошибка получения аккаунта: ${String(e)}` });
-          }
-        }, 2000);
-      } else {
-        setMsAuthCallback({ success: false, message: result.error || "Не удалось начать авторизацию Microsoft." });
-      }
+      await openMicrosoftOAuthBrowser();
+      writeLog("INFO", "Открыт системный браузер для входа через Microsoft.");
     } catch (e) {
-      setMsAuthCallback({ success: false, message: `Ошибка авторизации Microsoft: ${String(e)}` });
+      const msg = String(e);
+      setMsAuthFeedback({ success: false, message: msg });
+      writeLog("ERROR", `Не удалось открыть браузер Microsoft OAuth: ${msg}`);
+    }
+  }, [writeLog]);
+
+  const handleCompleteMicrosoftOAuth = useCallback(async (rawInput?: string) => {
+    if (!isTauriRuntime() || isCompletingRef.current) return;
+    const value = (rawInput ?? msRedirectInput).trim();
+    if (!value) {
+      setMsAuthFeedback({ success: false, message: "Вставьте ссылку с code= или код авторизации." });
+      return;
+    }
+    isCompletingRef.current = true;
+    setMsAuthBusy(true);
+    setMsAuthFeedback(null);
+    try {
+      const account = await completeMicrosoftOauth(value);
+      const cfg = await loadConfig();
+      setAccounts(cfg.accounts);
+      setActiveUuid(account.uuid);
+      setMsRedirectInput("");
+      setMsAuthFeedback(null);
+      setAccountView("list");
+      setNotice(`Выполнен вход: ${account.username}`);
+      writeLog("INFO", `Добавлен Microsoft-аккаунт: ${account.username}`);
+    } catch (e) {
+      const msg = String(e);
+      setMsAuthFeedback({ success: false, message: msg });
+      writeLog("ERROR", `Ошибка завершения входа Microsoft: ${msg}`);
     } finally {
       setMsAuthBusy(false);
+      isCompletingRef.current = false;
     }
-  }
+  }, [msRedirectInput, writeLog]);
+
+  // Auto-intercept Microsoft OAuth redirect URL from clipboard on window focus
+  useEffect(() => {
+    if (!accountOpen || accountView !== "microsoft") return;
+    const handleFocus = () => {
+      if (isCompletingRef.current) return;
+      navigator.clipboard?.readText()
+        .then((text) => {
+          const trimmed = text?.trim();
+          if (trimmed && trimmed.includes("oauth20_desktop.srf") && trimmed.includes("code=")) {
+            setMsRedirectInput(trimmed);
+            void handleCompleteMicrosoftOAuth(trimmed);
+          }
+        })
+        .catch(() => {
+          // clipboard permission denied or empty — ignore silently
+        });
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      window.removeEventListener("focus", handleFocus);
+    };
+  }, [accountOpen, accountView, handleCompleteMicrosoftOAuth]);
 
   async function handleAutoFindJava() {
     if (!isTauriRuntime()) return;
@@ -1480,7 +1626,9 @@ export default function App() {
 
       <aside className={`relative z-20 flex shrink-0 flex-col gap-4 border-r border-divider bg-frame py-4 transition-[width,padding] duration-200 ${collapsed ? "w-[60px] px-[7px]" : "w-[215px] px-4 max-sm:absolute max-sm:inset-y-0 max-sm:left-0"}`} aria-label="Боковая панель">
         <div data-tauri-drag-region className={`flex h-8 shrink-0 items-center gap-2 ${collapsed ? "justify-center" : "justify-start"}`}>
-          <span data-tauri-drag-region className="grid size-8 shrink-0 place-items-center rounded-[9px] border border-accent/25 bg-accent/14 text-warm"><Icon name="cube" size={21}/></span>
+          <span data-tauri-drag-region className="grid size-8 shrink-0 place-items-center rounded-[9px] border border-accent/25 bg-accent/14 text-warm">
+            <AccentLogo accentColor={accent} className="size-6" />
+          </span>
           {!collapsed && <span data-tauri-drag-region className="overflow-hidden whitespace-nowrap text-[17px] font-bold tracking-[-0.04em]">LVLauncher</span>}
         </div>
         <div className={`-my-2 flex h-11 shrink-0 items-center gap-2 ${collapsed ? "justify-center" : "justify-end"}`}>
@@ -1492,13 +1640,12 @@ export default function App() {
         <nav aria-label="Разделы лаунчера" className="min-h-0 flex-1 space-y-1 overflow-x-hidden overflow-y-auto py-0.5">
           {navigation.map(item => {
             const updateDot = item.id === "settings" && updateStatus === "available";
-            const settingsAccent = item.id === "settings" && updateStatus === "available";
-            return <button key={item.id} aria-label={item.name} aria-current={screen === item.id ? "page" : undefined} onClick={() => go(item.id)} className={`relative flex min-h-11 w-full items-center gap-2.5 overflow-hidden rounded-[9px] text-sm font-medium ${collapsed ? "justify-center px-1" : "justify-start px-2.5"} ${screen === item.id || settingsAccent ? selectedClass : "text-muted hover:bg-hover hover:text-ink"} ${settingsAccent ? "ring-1 ring-accent/50" : ""}`}>
+            return <button key={item.id} aria-label={item.name} aria-current={screen === item.id ? "page" : undefined} onClick={() => go(item.id)} className={`relative flex min-h-11 w-full items-center gap-2.5 overflow-hidden rounded-[9px] text-sm font-medium ${collapsed ? "justify-center px-1" : "justify-start px-2.5"} ${screen === item.id ? selectedClass : "text-muted hover:bg-hover hover:text-ink"}`}>
               <Icon name={item.icon} size={17}/>
               {!collapsed && <>
                 <span className="whitespace-nowrap">{item.name}</span>
                 {item.id === "mods" && <span className={`${tag} ml-auto px-1.5 py-0.5 font-mono`}>{installedMods.length}</span>}
-                {updateDot && <span className="ml-auto size-2.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-accent)_28%,transparent)]" aria-label="Доступно обновление"/>}
+                {updateDot && <span className="ml-auto size-2 shrink-0 rounded-full bg-accent" aria-label="Доступно обновление"/>}
               </>}
               {collapsed && updateDot && <span className="absolute right-1.5 top-1.5 size-2 rounded-full bg-accent" aria-hidden="true"/>}
             </button>;
@@ -1623,31 +1770,34 @@ export default function App() {
                   )) : <p className="p-3 text-sm text-muted">Аккаунтов пока нет. Нажмите + чтобы добавить.</p>)}
                   {accountView === "add" && <div className="space-y-1 pt-2">
                     <button className={`${control} min-h-11 w-full justify-start`} onClick={() => setAccountView("offline")}><Icon name="user"/>Офлайн аккаунт<span className="ml-auto"><Icon name="chevron" size={14}/></span></button>
-                    <button className={`${control} min-h-11 w-full justify-start`} onClick={() => { setMsClientId(""); setMsCustomClientOpen(false); setAccountView("microsoft"); }}><Icon name="external"/>Аккаунт Microsoft<span className="ml-auto"><Icon name="chevron" size={14}/></span></button>
+                    <button className={`${control} min-h-11 w-full justify-start`} onClick={() => void handleOpenMicrosoftOAuth()}><Icon name="external"/>Microsoft аккаунт<span className="ml-auto"><Icon name="chevron" size={14}/></span></button>
                   </div>}
                   {accountView === "offline" && <form onSubmit={e => void handleAddOffline(e)} className="space-y-3 pt-3">
                     <label className="block space-y-1 text-sm"><span>Никнейм</span><input className={inputClass} value={nickname} onChange={e => setNickname(e.target.value)} maxLength={16} pattern="[A-Za-z0-9_]{3,16}" placeholder="Например, Player" required/></label>
                     <p className="text-xs text-muted">От 3 до 16 латинских букв, цифр или _.</p>
                     <button className={primary}>Сохранить</button>
                   </form>}
-                  {accountView === "microsoft" && <div className="space-y-2 pt-3 text-sm">
-                    <p className="text-xs leading-relaxed text-muted">Вход через официальный Client ID Minecraft. Откроется окно авторизации Microsoft — подтвердите вход, и лаунчер получит профиль автоматически.</p>
-                    {msAuthCallback && (
-                      <div className={`text-xs p-2 rounded ${msAuthCallback.success ? 'bg-green/10 text-green' : 'bg-red/10 text-red'}`}>
-                        {msAuthCallback.message}
-                      </div>
+                  {accountView === "microsoft" && <form onSubmit={e => { e.preventDefault(); void handleCompleteMicrosoftOAuth(); }} className="space-y-2.5 pt-3 text-sm">
+                    <p className="text-xs leading-relaxed text-muted">
+                      Завершите вход в открывшемся браузере, затем скопируйте ссылку из адресной строки (содержащую <code className="font-mono text-ink">oauth20_desktop.srf?code=...</code>) и вставьте её ниже.
+                    </p>
+                    <input
+                      className={`${inputClass} font-mono text-xs`}
+                      value={msRedirectInput}
+                      onChange={e => setMsRedirectInput(e.target.value)}
+                      placeholder="https://login.live.com/oauth20_desktop.srf?code=..."
+                      disabled={msAuthBusy}
+                      autoFocus
+                    />
+                    {msAuthFeedback && (
+                      <p role="status" className={`rounded-lg px-2.5 py-1.5 text-xs ${msAuthFeedback.success ? "bg-[#6eac82]/15 text-[#6eac82]" : "bg-[#f87171]/15 text-[#f87171]"}`}>
+                        {msAuthFeedback.message}
+                      </p>
                     )}
-                    <button className={`${primary} w-full`} disabled={msAuthBusy} onClick={() => void handleStartMicrosoftAuth()}>{msAuthBusy ? "Ожидание входа…" : "Войти через Microsoft"}</button>
-                    <button type="button" className="text-xs text-muted hover:text-ink hover:underline" onClick={() => setMsCustomClientOpen(v => !v)}>
-                      {msCustomClientOpen ? "Скрыть свой Client ID" : "Свой Client ID"}
+                    <button type="submit" className={`${primary} w-full`} disabled={msAuthBusy || !msRedirectInput.trim()}>
+                      {msAuthBusy ? "Выполняется вход…" : "Завершить вход"}
                     </button>
-                    {msCustomClientOpen && (
-                      <label className="block space-y-1">
-                        <span>Azure Client ID</span>
-                        <input className={`${inputClass} font-mono`} value={msClientId} onChange={e => setMsClientId(e.target.value)} placeholder="00000000402b5328"/>
-                      </label>
-                    )}
-                  </div>}
+                  </form>}
                 </div>
               </div>}
             </div>
@@ -1816,13 +1966,14 @@ export default function App() {
         {screen === "settings" && <section className={`min-h-0 flex-1 space-y-4 overflow-x-hidden overflow-y-auto ${workspace}`}>
           <AboutLauncher
             versionLabel={appVersion ? `v${appVersion}` : "v0.1.0"}
+            accent={accent}
             status={updateStatus}
             updateInfo={updateInfo}
             updateProgress={updateProgress}
             onCheck={() => void runUpdateCheck(true)}
             onInstall={() => void runUpdateInstall()}
           />
-          <Appearance theme={theme} accent={accent} setTheme={setTheme} setAccent={setAccent} snow={snow} toggleSnow={() => setSnow(v => !v)}/>
+          <Appearance theme={theme} accent={accent} setTheme={handleSetTheme} setAccent={handleSetAccent} snow={snow} toggleSnow={handleToggleSnow}/>
           <div className={`${surface} space-y-3 p-4`}>
             <h2 className="flex items-center gap-2 text-[15px] font-semibold"><span className="text-muted"><Icon name="chip"/></span>Память</h2>
             <div className="flex flex-wrap items-center justify-between gap-2"><label htmlFor="ram" className="text-sm font-semibold">Выделено ОЗУ: <span className="font-mono text-warm">{ram} МБ</span></label><div className="flex gap-1.5">{[2, 4, 8, 12].map(n => <button key={n} className={`${control} ${ram === n * 1024 ? "border-accent/50 text-warm" : "text-muted"}`} onClick={() => setRam(n * 1024)}>{n} ГБ</button>)}</div></div>

@@ -28,6 +28,24 @@ pub struct LauncherConfig {
     pub instances: Vec<InstanceProfile>,
     #[serde(default)]
     pub active_instance_id: Option<String>,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_accent_color")]
+    pub accent_color: String,
+    #[serde(default = "default_snowfall")]
+    pub snowfall: bool,
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_accent_color() -> String {
+    "#D96B27".to_string()
+}
+
+fn default_snowfall() -> bool {
+    true
 }
 
 impl Default for LauncherConfig {
@@ -43,6 +61,9 @@ impl Default for LauncherConfig {
             close_on_launch: false,
             instances: Vec::new(),
             active_instance_id: None,
+            theme: default_theme(),
+            accent_color: default_accent_color(),
+            snowfall: default_snowfall(),
         }
     }
 }
