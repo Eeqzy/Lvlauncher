@@ -456,6 +456,7 @@ pub async fn start_microsoft_oauth(
         WebviewUrl::External(auth_url),
     )
     .title("Вход Microsoft — LVLauncher")
+    .incognito(true)
     .inner_size(520.0, 680.0)
     .center()
     .resizable(true)
