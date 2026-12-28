@@ -182,6 +182,10 @@ fn extract_natives(
         "32"
     };
 
+    // Collect native jars to build a cache stamp
+    let mut native_entries: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut stamp_parts: Vec<String> = Vec::new();
+
     for lib in libraries {
         let rules = lib.get("rules").and_then(|v| v.as_array());
         if !is_rule_allowed(rules.map(|v| v.as_slice())) {
@@ -214,6 +218,9 @@ fn extract_natives(
             continue;
         }
 
+        let jar_len = jar_path.metadata().map(|m| m.len()).unwrap_or(0);
+        stamp_parts.push(format!("{}:{}", native_rel_path, jar_len));
+
         let excludes: Vec<String> = lib
             .get("extract")
             .and_then(|e| e.get("exclude"))
@@ -225,6 +232,36 @@ fn extract_natives(
             })
             .unwrap_or_default();
 
+        native_entries.push((jar_path, excludes));
+    }
+
+    if native_entries.is_empty() {
+        return Ok(());
+    }
+
+    stamp_parts.sort();
+    let expected_stamp = stamp_parts.join("\n");
+    let stamp_path = natives_dir.join(".natives_stamp");
+    if let Ok(existing_stamp) = fs::read_to_string(&stamp_path) {
+        if existing_stamp == expected_stamp {
+            let has_native_file = fs::read_dir(natives_dir)
+                .map(|entries| {
+                    entries.flatten().any(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        name.ends_with(".dll")
+                            || name.ends_with(".so")
+                            || name.ends_with(".dylib")
+                            || name.contains(".so.")
+                    })
+                })
+                .unwrap_or(false);
+            if has_native_file {
+                return Ok(());
+            }
+        }
+    }
+
+    for (jar_path, excludes) in native_entries {
         let file = File::open(&jar_path)
             .map_err(|e| format!("Ошибка открытия native jar {:?}: {}", jar_path, e))?;
         let mut archive = ZipArchive::new(file)
@@ -266,6 +303,7 @@ fn extract_natives(
         }
     }
 
+    let _ = fs::write(&stamp_path, expected_stamp);
     Ok(())
 }
 
@@ -339,6 +377,95 @@ fn substitute_vars(arg: &str, vars: &[(&str, &str)]) -> String {
     result
 }
 
+fn is_quick_play_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--quickPlayPath"
+            | "--quickPlaySingleplayer"
+            | "--quickPlayMultiplayer"
+            | "--quickPlayRealms"
+    )
+}
+
+fn sanitize_game_args(raw_args: Vec<String>) -> Vec<String> {
+    let mut sanitized = Vec::with_capacity(raw_args.len());
+    let mut i = 0;
+
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+
+        if is_quick_play_flag(arg) {
+            i += 1;
+            if i < raw_args.len() && !raw_args[i].starts_with("--") {
+                i += 1;
+            }
+            continue;
+        }
+
+        if arg.starts_with("--quickPlay") {
+            if let Some((_, _val)) = arg.split_once('=') {
+                i += 1;
+                continue;
+            }
+        }
+
+        if arg.starts_with("--") && i + 1 < raw_args.len() && !raw_args[i + 1].starts_with("--") {
+            let val = &raw_args[i + 1];
+            if val.contains("${") && val.contains('}') {
+                i += 2;
+                continue;
+            }
+            sanitized.push(arg.clone());
+            sanitized.push(val.clone());
+            i += 2;
+            continue;
+        }
+
+        if arg.contains("${") && arg.contains('}') {
+            i += 1;
+            continue;
+        }
+
+        sanitized.push(arg.clone());
+        i += 1;
+    }
+
+    sanitized
+}
+
+fn detect_java_major_from_release(java_path: &str) -> Option<u32> {
+    let java_bin = Path::new(java_path);
+    let java_home = java_bin.parent()?.parent()?;
+    let release_path = java_home.join("release");
+    let content = fs::read_to_string(release_path).ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("JAVA_VERSION=") {
+            let ver = rest.trim().trim_matches('"');
+            let first = ver.split('.').next()?;
+            let major: u32 = first.parse().ok()?;
+            if major == 1 {
+                let second = ver.split('.').nth(1)?;
+                return second.parse().ok();
+            }
+            return Some(major);
+        }
+    }
+    None
+}
+
+const MODERN_G1GC_FLAGS: &[&str] = &[
+    "-XX:+UseG1GC",
+    "-XX:+ParallelRefProcEnabled",
+    "-XX:MaxGCPauseMillis=200",
+    "-XX:+UnlockExperimentalVMOptions",
+    "-XX:+DisableExplicitGC",
+    "-XX:G1NewSizePercent=30",
+    "-XX:G1MaxNewSizePercent=40",
+    "-XX:G1HeapRegionSize=8M",
+    "-XX:G1ReservePercent=20",
+    "-XX:InitiatingHeapOccupancyPercent=15",
+];
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn launch_minecraft(
@@ -398,9 +525,24 @@ pub async fn launch_minecraft(
     let min_ram = ram_mb.min(512);
     cmd_args.push(format!("-Xmx{}M", ram_mb));
     cmd_args.push(format!("-Xms{}M", min_ram));
-    cmd_args.push(format!("-Djava.library.path={}", natives_str));
 
     let expanded_jvm = expand_argument_values(&profile.jvm_args);
+    let java_major = detect_java_major_from_release(&java_path).unwrap_or(0);
+    let has_gc_flag = expanded_jvm.iter().any(|a| {
+        a.contains("UseG1GC")
+            || a.contains("UseZGC")
+            || a.contains("UseShenandoahGC")
+            || a.contains("UseParallelGC")
+            || a.contains("UseSerialGC")
+    });
+    if java_major >= 17 && !has_gc_flag {
+        for flag in MODERN_G1GC_FLAGS {
+            cmd_args.push((*flag).to_string());
+        }
+    }
+
+    cmd_args.push(format!("-Djava.library.path={}", natives_str));
+
     let mut has_cp = false;
     for arg in expanded_jvm {
         let sub = substitute_vars(&arg, &vars);
@@ -416,15 +558,17 @@ pub async fn launch_minecraft(
 
     cmd_args.push(profile.main_class);
 
+    let mut raw_game_args: Vec<String> = Vec::new();
     if !profile.game_args.is_empty() {
         for arg in expand_argument_values(&profile.game_args) {
-            cmd_args.push(substitute_vars(&arg, &vars));
+            raw_game_args.push(substitute_vars(&arg, &vars));
         }
     } else if let Some(legacy) = profile.legacy_minecraft_args {
         for arg in legacy.split_whitespace() {
-            cmd_args.push(substitute_vars(arg, &vars));
+            raw_game_args.push(substitute_vars(arg, &vars));
         }
     }
+    cmd_args.extend(sanitize_game_args(raw_game_args));
 
     let mut cmd = Command::new(&java_path);
     cmd.args(&cmd_args)

@@ -86,54 +86,95 @@ function renderTintedLogo(img: HTMLImageElement, accentColor: string): string {
   const cached = logoCache.get(normalized);
   if (cached) return cached;
 
-  const size = 128;
-  const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return lv2Logo;
+  const srcSize = 256;
+  const srcCanvas = document.createElement("canvas");
+  srcCanvas.width = srcSize;
+  srcCanvas.height = srcSize;
+  const srcCtx = srcCanvas.getContext("2d");
+  if (!srcCtx) return lv2Logo;
 
-  ctx.clearRect(0, 0, size, size);
-  ctx.drawImage(img, 0, 0, size, size);
+  srcCtx.clearRect(0, 0, srcSize, srcSize);
+  srcCtx.drawImage(img, 0, 0, srcSize, srcSize);
 
-  const imageData = ctx.getImageData(0, 0, size, size);
+  const imageData = srcCtx.getImageData(0, 0, srcSize, srcSize);
   const { data } = imageData;
-  const bgLum = detectBackgroundLuminance(data, size, size);
+  const bgLum = detectBackgroundLuminance(data, srcSize, srcSize);
   const isDarkBg = bgLum < 128;
   const [ar, ag, ab] = parseHexColor(normalized);
 
-  for (let i = 0; i < data.length; i += 4) {
-    const origAlpha = data[i + 3];
-    if (origAlpha === 0) {
-      data[i + 3] = 0;
-      continue;
-    }
+  let minX = srcSize;
+  let minY = srcSize;
+  let maxX = -1;
+  let maxY = -1;
 
-    const lum = luminance(data[i], data[i + 1], data[i + 2]);
-    let strength: number;
-    if (isDarkBg) {
-      const low = bgLum + 18;
-      const high = Math.max(low + 1, 238);
-      strength = (lum - low) / (high - low);
-    } else {
-      const high = bgLum - 18;
-      const low = Math.min(high - 1, 18);
-      strength = (high - lum) / (high - low);
-    }
+  for (let y = 0; y < srcSize; y += 1) {
+    for (let x = 0; x < srcSize; x += 1) {
+      const i = (y * srcSize + x) * 4;
+      const origAlpha = data[i + 3];
+      if (origAlpha === 0) {
+        data[i + 3] = 0;
+        continue;
+      }
 
-    if (strength <= 0) {
-      data[i + 3] = 0;
-    } else {
-      const clamped = Math.min(1, strength);
-      data[i] = ar;
-      data[i + 1] = ag;
-      data[i + 2] = ab;
-      data[i + 3] = Math.round((origAlpha / 255) * clamped * 255);
+      const lum = luminance(data[i], data[i + 1], data[i + 2]);
+      let strength: number;
+      if (isDarkBg) {
+        const low = bgLum + 18;
+        const high = Math.max(low + 1, 238);
+        strength = (lum - low) / (high - low);
+      } else {
+        const high = bgLum - 18;
+        const low = Math.min(high - 1, 18);
+        strength = (high - lum) / (high - low);
+      }
+
+      if (strength <= 0) {
+        data[i + 3] = 0;
+      } else {
+        const clamped = Math.min(1, strength);
+        const outAlpha = Math.round((origAlpha / 255) * clamped * 255);
+        data[i] = ar;
+        data[i + 1] = ag;
+        data[i + 2] = ab;
+        data[i + 3] = outAlpha;
+
+        if (outAlpha > 15) {
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
+      }
     }
   }
 
-  ctx.putImageData(imageData, 0, 0);
-  const dataUrl = canvas.toDataURL("image/png");
+  srcCtx.putImageData(imageData, 0, 0);
+
+  const outSize = 128;
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = outSize;
+  outCanvas.height = outSize;
+  const outCtx = outCanvas.getContext("2d");
+  if (!outCtx) return srcCanvas.toDataURL("image/png");
+
+  outCtx.clearRect(0, 0, outSize, outSize);
+  outCtx.imageSmoothingEnabled = true;
+  outCtx.imageSmoothingQuality = "high";
+
+  if (maxX >= minX && maxY >= minY) {
+    const cropW = maxX - minX + 1;
+    const cropH = maxY - minY + 1;
+    const scale = outSize / Math.max(cropW, cropH);
+    const drawW = cropW * scale;
+    const drawH = cropH * scale;
+    const offsetX = (outSize - drawW) / 2;
+    const offsetY = (outSize - drawH) / 2;
+    outCtx.drawImage(srcCanvas, minX, minY, cropW, cropH, offsetX, offsetY, drawW, drawH);
+  } else {
+    outCtx.drawImage(srcCanvas, 0, 0, outSize, outSize);
+  }
+
+  const dataUrl = outCanvas.toDataURL("image/png");
   logoCache.set(normalized, dataUrl);
   return dataUrl;
 }

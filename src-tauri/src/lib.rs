@@ -370,6 +370,7 @@ pub fn run() {
             auth::refresh_microsoft_account,
             auth::remove_account,
             auth::set_active_account,
+            auth::start_microsoft_oauth,
             auth::open_microsoft_oauth_browser,
             auth::complete_microsoft_oauth,
         ])

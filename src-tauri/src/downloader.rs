@@ -120,7 +120,26 @@ pub fn is_rule_allowed(rules: Option<&[Value]>) -> bool {
             true
         };
 
-        if os_match {
+        // Strictly evaluate feature flags (all quick_play / demo / custom resolution default to false)
+        let features_match =
+            if let Some(features_obj) = rule.get("features").and_then(|v| v.as_object()) {
+                features_obj.iter().all(|(key, expected)| {
+                    let actual = match key.as_str() {
+                        "is_demo_user"
+                        | "has_custom_resolution"
+                        | "has_quick_plays_support"
+                        | "is_quick_play_singleplayer"
+                        | "is_quick_play_multiplayer"
+                        | "is_quick_play_realms" => false,
+                        _ => false,
+                    };
+                    expected.as_bool().map(|v| v == actual).unwrap_or(false)
+                })
+            } else {
+                true
+            };
+
+        if os_match && features_match {
             allowed = action == "allow";
         }
     }
@@ -147,20 +166,26 @@ async fn download_file_verified(
     url: &str,
     dest: &Path,
     expected_sha1: Option<&str>,
+    expected_size: Option<u64>,
 ) -> Result<(), String> {
     if dest.exists() {
+        if let Ok(meta) = dest.metadata() {
+            let len = meta.len();
+            // Fast-path: skip SHA-1 recomputation when file size matches manifest size
+            if let Some(sz) = expected_size {
+                if sz > 0 && len == sz {
+                    return Ok(());
+                }
+            } else if expected_sha1.is_none() && len > 0 {
+                return Ok(());
+            }
+        }
         if let Some(sha) = expected_sha1 {
             if let Ok(actual) = compute_sha1(dest) {
                 if actual.eq_ignore_ascii_case(sha) {
                     return Ok(());
                 }
             }
-        } else if dest
-            .metadata()
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
-        {
-            return Ok(());
         }
     }
 
@@ -230,6 +255,7 @@ struct DownloadTask {
     url: String,
     dest: PathBuf,
     sha1: Option<String>,
+    size: Option<u64>,
     label: String,
 }
 
@@ -260,10 +286,12 @@ fn collect_vanilla_library_tasks(libraries: &[Value], game_dir: &Path) -> Vec<Do
                     .get("sha1")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
+                let size = artifact.get("size").and_then(|v| v.as_u64());
                 tasks.push(DownloadTask {
                     url: url.to_string(),
                     dest: game_dir.join("libraries").join(path),
                     sha1,
+                    size,
                     label: path.to_string(),
                 });
             }
@@ -285,6 +313,7 @@ fn collect_vanilla_library_tasks(libraries: &[Value], game_dir: &Path) -> Vec<Do
                         .get("sha1")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
+                    size: lib.get("size").and_then(|v| v.as_u64()),
                     label: rel_path,
                 });
             }
@@ -306,10 +335,12 @@ fn collect_vanilla_library_tasks(libraries: &[Value], game_dir: &Path) -> Vec<Do
                             .get("sha1")
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string());
+                        let size = native_artifact.get("size").and_then(|v| v.as_u64());
                         tasks.push(DownloadTask {
                             url: url.to_string(),
                             dest: game_dir.join("libraries").join(path),
                             sha1,
+                            size,
                             label: path.to_string(),
                         });
                     }
@@ -350,7 +381,14 @@ async fn run_parallel_downloads(
                 .acquire()
                 .await
                 .map_err(|e| format!("Ошибка семафора загрузки: {}", e))?;
-            download_file_verified(&client, &task.url, &task.dest, task.sha1.as_deref()).await?;
+            download_file_verified(
+                &client,
+                &task.url,
+                &task.dest,
+                task.sha1.as_deref(),
+                task.size,
+            )
+            .await?;
             let current = done.fetch_add(1, Ordering::Relaxed) + 1;
             emit_progress(&handle, &stage_name, &task.label, current, total);
             Ok(())
@@ -451,10 +489,11 @@ pub async fn download_minecraft_version(
             .and_then(|v| v.as_str())
             .ok_or("В JSON версии отсутствует downloads.client.url")?;
         let jar_sha1 = client_dl.get("sha1").and_then(|v| v.as_str());
+        let jar_size = client_dl.get("size").and_then(|v| v.as_u64());
         let jar_path = version_dir.join(format!("{}.jar", version_id));
 
         emit_progress(&app_handle, "client", &format!("{}.jar", version_id), 0, 1);
-        download_file_verified(&client, jar_url, &jar_path, jar_sha1).await?;
+        download_file_verified(&client, jar_url, &jar_path, jar_sha1, jar_size).await?;
         emit_progress(&app_handle, "client", &format!("{}.jar", version_id), 1, 1);
     }
 
@@ -475,13 +514,14 @@ pub async fn download_minecraft_version(
             .and_then(|v| v.as_str())
             .ok_or("Отсутствует assetIndex.url")?;
         let index_sha1 = asset_index.get("sha1").and_then(|v| v.as_str());
+        let index_size = asset_index.get("size").and_then(|v| v.as_u64());
 
         let index_path = game_path
             .join("assets")
             .join("indexes")
             .join(format!("{}.json", index_id));
         emit_progress(&app_handle, "asset-index", &format!("{}.json", index_id), 0, 1);
-        download_file_verified(&client, index_url, &index_path, index_sha1).await?;
+        download_file_verified(&client, index_url, &index_path, index_sha1, index_size).await?;
         emit_progress(&app_handle, "asset-index", &format!("{}.json", index_id), 1, 1);
 
         let index_content = fs::read_to_string(&index_path)
@@ -506,6 +546,7 @@ pub async fn download_minecraft_version(
                 url,
                 dest,
                 sha1: Some(obj.hash.clone()),
+                size: Some(obj.size),
                 label: obj.hash,
             });
         }
@@ -575,6 +616,7 @@ async fn install_maven_profile_loader(
                     .get("sha1")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                size: lib.get("size").and_then(|v| v.as_u64()),
                 label: rel_path,
             });
         }
@@ -684,7 +726,7 @@ pub async fn install_loader(
             );
             let installer_path = game_path.join("cache").join(&file_name);
             emit_progress(&app_handle, "forge", &file_name, 0, 1);
-            download_file_verified(&client, &url, &installer_path, None).await?;
+            download_file_verified(&client, &url, &installer_path, None, None).await?;
             run_java_installer(&installer_path, &game_path, &app_handle, "forge").await?;
             emit_progress(&app_handle, "done", &file_name, 1, 1);
             Ok(())
@@ -697,7 +739,7 @@ pub async fn install_loader(
             );
             let installer_path = game_path.join("cache").join(&file_name);
             emit_progress(&app_handle, "neoforge", &file_name, 0, 1);
-            download_file_verified(&client, &url, &installer_path, None).await?;
+            download_file_verified(&client, &url, &installer_path, None, None).await?;
             run_java_installer(&installer_path, &game_path, &app_handle, "neoforge").await?;
             emit_progress(&app_handle, "done", &file_name, 1, 1);
             Ok(())
@@ -734,7 +776,7 @@ pub async fn install_loader(
             let jar_dest = game_path.join("libraries").join(&jar_rel);
 
             emit_progress(&app_handle, "optifine", &format!("OptiFine-{}.jar", optifine_ver), 1, 2);
-            download_file_verified(&client, &download_url, &jar_dest, None).await?;
+            download_file_verified(&client, &download_url, &jar_dest, None, None).await?;
 
             let profile_id = format!("{}-OptiFine_{}", mc_version, loader_version);
             let profile_dir = game_path.join("versions").join(&profile_id);

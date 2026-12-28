@@ -3,17 +3,21 @@ use md5::{Digest, Md5};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Url};
+use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
+use tokio::sync::oneshot;
 
-/// Official Minecraft Launcher Azure/MSA Client ID (Authorization Code + live.com redirect).
+/// Official Minecraft Launcher Azure/MSA Client ID.
 pub const DEFAULT_MS_CLIENT_ID: &str = "00000000402b5328";
+const OAUTH_WINDOW_LABEL: &str = "ms-oauth";
 
 const MS_AUTHORIZE_URL: &str = "https://login.live.com/oauth20_authorize.srf";
 const MS_TOKEN_URL: &str = "https://login.live.com/oauth20_token.srf";
-const MS_REDIRECT_URI: &str = "https://login.live.com/oauth20_desktop.srf";
-const MS_SCOPE: &str = "service::user.auth.xboxlive.com::MBI_SSL";
+const MS_REDIRECT_URI: &str = "https://live.com";
+const MS_SCOPE: &str = "service::https://xboxlive.com::MBI_SSL";
 
 const XBL_AUTH_URL: &str = "https://user.auth.xboxlive.com/user/authenticate";
 const XSTS_AUTH_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
@@ -415,6 +419,83 @@ pub fn remove_account(uuid: String, app_handle: AppHandle) -> Result<LauncherCon
 
     save_config_inner(&config, &app_handle)?;
     Ok(config)
+}
+
+fn is_ms_redirect_url(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    url.scheme() == "https" && (host.eq_ignore_ascii_case("live.com") || host.eq_ignore_ascii_case("www.live.com"))
+}
+
+/// Instant Microsoft OAuth inside an embedded Tauri WebView window.
+#[tauri::command]
+pub async fn start_microsoft_oauth(
+    app_handle: AppHandle,
+    client_id: Option<String>,
+) -> Result<Account, String> {
+    let client_id = resolve_client_id(client_id);
+    let auth_url = build_authorize_url(&client_id)?;
+
+    if let Some(existing) = app_handle.get_webview_window(OAUTH_WINDOW_LABEL) {
+        let _ = existing.close();
+    }
+
+    let (tx, rx) = oneshot::channel::<Result<String, String>>();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let handled = Arc::new(AtomicBool::new(false));
+
+    let nav_tx = Arc::clone(&tx);
+    let nav_handled = Arc::clone(&handled);
+    let nav_app = app_handle.clone();
+
+    let window = WebviewWindowBuilder::new(
+        &app_handle,
+        OAUTH_WINDOW_LABEL,
+        WebviewUrl::External(auth_url),
+    )
+    .title("Вход Microsoft — LVLauncher")
+    .inner_size(520.0, 680.0)
+    .center()
+    .resizable(true)
+    .on_navigation(move |url| {
+        if !is_ms_redirect_url(url) {
+            return true;
+        }
+        if nav_handled.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+
+        let result = extract_oauth_code(url.as_str());
+        if let Some(sender) = nav_tx.lock().ok().and_then(|mut g| g.take()) {
+            let _ = sender.send(result);
+        }
+        if let Some(win) = nav_app.get_webview_window(OAUTH_WINDOW_LABEL) {
+            let _ = win.close();
+        }
+        false
+    })
+    .build()
+    .map_err(|e| format!("Не удалось открыть окно входа Microsoft: {}", e))?;
+
+    let close_tx = Arc::clone(&tx);
+    let close_handled = Arc::clone(&handled);
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) && !close_handled.swap(true, Ordering::SeqCst) {
+            if let Some(sender) = close_tx.lock().ok().and_then(|mut g| g.take()) {
+                let _ = sender.send(Err("Вход отменён пользователем".to_string()));
+            }
+        }
+    });
+
+    let auth_code = rx
+        .await
+        .map_err(|_| "Окно входа Microsoft было закрыто".to_string())??;
+
+    let http = build_client()?;
+    let (ms_access, ms_refresh) =
+        exchange_authorization_code(&http, &client_id, &auth_code).await?;
+    let account = minecraft_login_chain(&http, &ms_access, ms_refresh).await?;
+    upsert_account_and_save(&account, &app_handle)?;
+    Ok(account)
 }
 
 /// Opens the Microsoft OAuth flow in system browser

@@ -279,6 +279,14 @@ export async function addOfflineAccount(username: string): Promise<Account> {
   return invoke<Account>("add_offline_account", { username });
 }
 
+export async function startMicrosoftOauth(
+  clientId?: string | null
+): Promise<Account> {
+  return invoke<Account>("start_microsoft_oauth", {
+    clientId: clientId?.trim() ? clientId.trim() : null,
+  });
+}
+
 export async function openMicrosoftOAuthBrowser(
   clientId?: string | null
 ): Promise<void> {

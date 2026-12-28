@@ -8,7 +8,6 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import {
   addOfflineAccount,
   closeLauncherWindow,
-  completeMicrosoftOauth,
   deleteMod,
   downloadMinecraftVersion,
   findJavaInstallations,
@@ -29,7 +28,6 @@ import {
   onDownloadProgress,
   onGameLog,
   openGameFolder,
-  openMicrosoftOAuthBrowser,
   pickFolder,
   pickJavaFile,
   pickModFiles,
@@ -38,6 +36,7 @@ import {
   saveConfig,
   searchModrinthMods,
   setActiveAccount,
+  startMicrosoftOauth,
   toggleMaximizeLauncherWindow,
   toggleMod as toggleModApi,
   type Account as BackendAccount,
@@ -182,6 +181,23 @@ function pickBestJava(list: JavaInfo[]): JavaInfo | undefined {
     list.find(j => j.major_version === 17) ??
     list[0]
   );
+}
+
+function getRequiredJavaLabel(mcVersion: string): string {
+  const match = mcVersion.match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!match) return "Java 17+";
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = match[3] ? Number(match[3]) : 0;
+
+  if (major >= 26) return "Требуется Java 25+";
+  if (major === 1) {
+    if (minor >= 21 || (minor === 20 && patch >= 5)) return "Java 21+";
+    if (minor >= 18) return "Java 17+";
+    if (minor === 17) return "Java 16+";
+    return "Java 8";
+  }
+  return "Java 21+";
 }
 
 function resolveLaunchVersionId(loader: Loader, mcVersion: string, loaderVersion: string): string {
@@ -673,15 +689,12 @@ export default function App() {
   const [accounts, setAccounts] = useState<BackendAccount[]>([]);
   const [activeUuid, setActiveUuid] = useState<string | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
-  const [accountView, setAccountView] = useState<"list" | "add" | "offline" | "microsoft">("list");
+  const [accountView, setAccountView] = useState<"list" | "add" | "offline">("list");
   const accountBox = useRef<HTMLDivElement>(null);
   const accountTrigger = useRef<HTMLButtonElement>(null);
   const accountAdd = useRef<HTMLButtonElement>(null);
   const [nickname, setNickname] = useState("");
-  const [msRedirectInput, setMsRedirectInput] = useState("");
   const [msAuthBusy, setMsAuthBusy] = useState(false);
-  const [msAuthFeedback, setMsAuthFeedback] = useState<{ success: boolean; message: string } | null>(null);
-  const isCompletingRef = useRef(false);
 
   // Download & launch progress
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
@@ -1225,6 +1238,50 @@ export default function App() {
     writeLog("INFO", `Создана сборка «${name}» (${instanceDraft.loader} ${instanceDraft.mc_version}).`);
   }
 
+  async function handleDownloadOnly() {
+    if (!isTauriRuntime()) {
+      setNotice("Загрузка доступна только в десктопном приложении Tauri.");
+      return;
+    }
+
+    setAccountOpen(false);
+    setVersionOpen(false);
+    setIsLaunching(true);
+    setDownloadProgress({ stage: "prepare", file: selectedVersion, current: 0, total: 1, percent: 0 });
+    writeLog("INFO", `Загрузка ${versionName}...`);
+
+    try {
+      await downloadMinecraftVersion(selectedVersion, gameDir);
+
+      if (selectedLoader !== "Vanilla") {
+        let resolvedLoaderVer = loaderVersion;
+        if (!resolvedLoaderVer) {
+          const available = await getLoaderVersions(selectedLoader.toLowerCase(), selectedVersion);
+          resolvedLoaderVer = available[0]?.id ?? "";
+        }
+        if (!resolvedLoaderVer) {
+          throw new Error(`Не найдена версия ${selectedLoader} для Minecraft ${selectedVersion}`);
+        }
+        setLoaderVersion(resolvedLoaderVer);
+        updateActiveInstance({ loader_version: resolvedLoaderVer });
+        writeLog("INFO", `Установка ${selectedLoader} ${resolvedLoaderVer}...`);
+        await installLoader(selectedLoader.toLowerCase(), selectedVersion, resolvedLoaderVer, gameDir);
+      }
+
+      const refreshed = await getInstalledVersions(gameDir);
+      setInstalledVersions(refreshed);
+      setNotice(`Версия ${versionName} загружена и готова к запуску.`);
+      writeLog("INFO", `Версия ${versionName} успешно загружена.`);
+    } catch (e) {
+      const msg = String(e);
+      writeLog("ERROR", msg);
+      setNotice(`Ошибка загрузки: ${msg}`);
+    } finally {
+      setIsLaunching(false);
+      setDownloadProgress(null);
+    }
+  }
+
   async function handleLaunch() {
     if (!isTauriRuntime()) {
       setNotice("Запуск доступен только в десктопном приложении Tauri.");
@@ -1490,75 +1547,30 @@ export default function App() {
   }
 
   const handleOpenMicrosoftOAuth = useCallback(async () => {
-    setMsRedirectInput("");
-    setMsAuthFeedback(null);
-    setAccountView("microsoft");
     if (!isTauriRuntime()) {
-      setMsAuthFeedback({ success: false, message: "Вход Microsoft доступен только в десктопном приложении." });
+      setNotice("Вход Microsoft доступен только в десктопном приложении.");
       return;
     }
-    try {
-      await openMicrosoftOAuthBrowser();
-      writeLog("INFO", "Открыт системный браузер для входа через Microsoft.");
-    } catch (e) {
-      const msg = String(e);
-      setMsAuthFeedback({ success: false, message: msg });
-      writeLog("ERROR", `Не удалось открыть браузер Microsoft OAuth: ${msg}`);
-    }
-  }, [writeLog]);
-
-  const handleCompleteMicrosoftOAuth = useCallback(async (rawInput?: string) => {
-    if (!isTauriRuntime() || isCompletingRef.current) return;
-    const value = (rawInput ?? msRedirectInput).trim();
-    if (!value) {
-      setMsAuthFeedback({ success: false, message: "Вставьте ссылку с code= или код авторизации." });
-      return;
-    }
-    isCompletingRef.current = true;
+    if (msAuthBusy) return;
     setMsAuthBusy(true);
-    setMsAuthFeedback(null);
+    setAccountOpen(false);
+    writeLog("INFO", "Открыто встроенное окно входа Microsoft...");
     try {
-      const account = await completeMicrosoftOauth(value);
+      const account = await startMicrosoftOauth();
       const cfg = await loadConfig();
       setAccounts(cfg.accounts);
       setActiveUuid(account.uuid);
-      setMsRedirectInput("");
-      setMsAuthFeedback(null);
       setAccountView("list");
       setNotice(`Выполнен вход: ${account.username}`);
       writeLog("INFO", `Добавлен Microsoft-аккаунт: ${account.username}`);
     } catch (e) {
       const msg = String(e);
-      setMsAuthFeedback({ success: false, message: msg });
-      writeLog("ERROR", `Ошибка завершения входа Microsoft: ${msg}`);
+      setNotice(`Ошибка входа Microsoft: ${msg}`);
+      writeLog("ERROR", `Ошибка входа Microsoft: ${msg}`);
     } finally {
       setMsAuthBusy(false);
-      isCompletingRef.current = false;
     }
-  }, [msRedirectInput, writeLog]);
-
-  // Auto-intercept Microsoft OAuth redirect URL from clipboard on window focus
-  useEffect(() => {
-    if (!accountOpen || accountView !== "microsoft") return;
-    const handleFocus = () => {
-      if (isCompletingRef.current) return;
-      navigator.clipboard?.readText()
-        .then((text) => {
-          const trimmed = text?.trim();
-          if (trimmed && trimmed.includes("oauth20_desktop.srf") && trimmed.includes("code=")) {
-            setMsRedirectInput(trimmed);
-            void handleCompleteMicrosoftOAuth(trimmed);
-          }
-        })
-        .catch(() => {
-          // clipboard permission denied or empty — ignore silently
-        });
-    };
-    window.addEventListener("focus", handleFocus);
-    return () => {
-      window.removeEventListener("focus", handleFocus);
-    };
-  }, [accountOpen, accountView, handleCompleteMicrosoftOAuth]);
+  }, [msAuthBusy, writeLog]);
 
   async function handleAutoFindJava() {
     if (!isTauriRuntime()) return;
@@ -1728,9 +1740,12 @@ export default function App() {
                   const warning = !mod.is_compatible ? `Несовместим с ${selectedLoader} ${selectedVersion}` : "";
                   return <div key={mod.file_name} className="flex min-w-0 items-center gap-2 py-2.5">
                     <Checkbox label={`Мод ${mod.name}`} description={warning || undefined} checked={mod.enabled} onChange={() => void handleToggleMod(mod)}/>
-                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <span className="min-w-0 truncate text-sm">{mod.name}</span>
-                      <CompatibilityBadge warning={warning}/>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="min-w-0 truncate text-sm font-medium">{mod.name}</span>
+                        <CompatibilityBadge warning={warning}/>
+                      </div>
+                      <p className="truncate text-xs text-muted">{mod.version} · {mod.file_name}</p>
                     </div>
                   </div>;
                 }) : <p className="py-4 text-sm text-muted">В сборке «{activeInstance.name}» пока нет модов.</p>}
@@ -1753,7 +1768,7 @@ export default function App() {
               {accountOpen && <div role="region" aria-label="Управление аккаунтами" className={`${popoverSurface} left-0 h-auto max-h-[min(360px,calc(100dvh-158px))] w-[min(320px,calc(100vw-112px))]`}>
                 <div className="flex h-9 shrink-0 items-center gap-1 border-b border-edge [&_button]:h-9">
                   {accountView !== "list" && <button type="button" className={iconButton} onClick={() => setAccountView(accountView === "add" ? "list" : "add")}><Icon name="back"/></button>}
-                  <h2 className="min-w-0 flex-1 px-1 text-sm font-medium">{accountView === "list" ? "Аккаунты" : accountView === "add" ? "Добавить аккаунт" : accountView === "offline" ? "Офлайн-никнейм" : "Microsoft OAuth"}</h2>
+                  <h2 className="min-w-0 flex-1 px-1 text-sm font-medium">{accountView === "list" ? "Аккаунты" : accountView === "add" ? "Добавить аккаунт" : "Офлайн-никнейм"}</h2>
                   {accountView === "list" && <button ref={accountAdd} className={`${iconButton} text-warm`} onClick={() => { setNickname(""); setAccountView("add"); }}><Icon name="plus"/></button>}
                   <button className={iconButton} onClick={() => setAccountOpen(false)}><Icon name="x"/></button>
                 </div>
@@ -1770,33 +1785,12 @@ export default function App() {
                   )) : <p className="p-3 text-sm text-muted">Аккаунтов пока нет. Нажмите + чтобы добавить.</p>)}
                   {accountView === "add" && <div className="space-y-1 pt-2">
                     <button className={`${control} min-h-11 w-full justify-start`} onClick={() => setAccountView("offline")}><Icon name="user"/>Офлайн аккаунт<span className="ml-auto"><Icon name="chevron" size={14}/></span></button>
-                    <button className={`${control} min-h-11 w-full justify-start`} onClick={() => void handleOpenMicrosoftOAuth()}><Icon name="external"/>Microsoft аккаунт<span className="ml-auto"><Icon name="chevron" size={14}/></span></button>
+                    <button className={`${control} min-h-11 w-full justify-start`} disabled={msAuthBusy} onClick={() => void handleOpenMicrosoftOAuth()}><Icon name="external"/>{msAuthBusy ? "Открытие окна входа…" : "Microsoft аккаунт"}<span className="ml-auto"><Icon name="chevron" size={14}/></span></button>
                   </div>}
                   {accountView === "offline" && <form onSubmit={e => void handleAddOffline(e)} className="space-y-3 pt-3">
                     <label className="block space-y-1 text-sm"><span>Никнейм</span><input className={inputClass} value={nickname} onChange={e => setNickname(e.target.value)} maxLength={16} pattern="[A-Za-z0-9_]{3,16}" placeholder="Например, Player" required/></label>
                     <p className="text-xs text-muted">От 3 до 16 латинских букв, цифр или _.</p>
                     <button className={primary}>Сохранить</button>
-                  </form>}
-                  {accountView === "microsoft" && <form onSubmit={e => { e.preventDefault(); void handleCompleteMicrosoftOAuth(); }} className="space-y-2.5 pt-3 text-sm">
-                    <p className="text-xs leading-relaxed text-muted">
-                      Завершите вход в открывшемся браузере, затем скопируйте ссылку из адресной строки (содержащую <code className="font-mono text-ink">oauth20_desktop.srf?code=...</code>) и вставьте её ниже.
-                    </p>
-                    <input
-                      className={`${inputClass} font-mono text-xs`}
-                      value={msRedirectInput}
-                      onChange={e => setMsRedirectInput(e.target.value)}
-                      placeholder="https://login.live.com/oauth20_desktop.srf?code=..."
-                      disabled={msAuthBusy}
-                      autoFocus
-                    />
-                    {msAuthFeedback && (
-                      <p role="status" className={`rounded-lg px-2.5 py-1.5 text-xs ${msAuthFeedback.success ? "bg-[#6eac82]/15 text-[#6eac82]" : "bg-[#f87171]/15 text-[#f87171]"}`}>
-                        {msAuthFeedback.message}
-                      </p>
-                    )}
-                    <button type="submit" className={`${primary} w-full`} disabled={msAuthBusy || !msRedirectInput.trim()}>
-                      {msAuthBusy ? "Выполняется вход…" : "Завершить вход"}
-                    </button>
                   </form>}
                 </div>
               </div>}
@@ -1805,7 +1799,7 @@ export default function App() {
             <div ref={versionBox} className="relative min-w-0 flex-1" onKeyDown={event => { if (event.key === "Escape" && versionOpen) { event.stopPropagation(); closeVersion(); } }}>
               <button ref={versionTrigger} aria-expanded={versionOpen} onClick={() => { if (versionOpen) closeVersion(); else { setLoaderFilter(selectedLoader); setVersionSearch(""); setAccountOpen(false); setVersionOpen(true); } }} className={`${control} h-[46px] min-w-0 w-full justify-start bg-panel text-left`}>
                 <span className="hidden text-warm min-[850px]:inline"><Icon name="layers" size={17}/></span>
-                <span className="min-w-0 flex-1"><strong className="block truncate text-sm leading-4">{selectedLoader} <span className="font-mono">{selectedVersion}</span></strong><span className="block truncate text-xs text-muted">{isVersionInstalled(selectedLoader, selectedVersion) ? "Установлено" : "Mojang API"}</span></span>
+                <span className="min-w-0 flex-1"><strong className="block truncate text-sm leading-4">{selectedLoader} <span className="font-mono">{selectedVersion}</span></strong><span className="block truncate text-xs text-muted">{isVersionInstalled(selectedLoader, selectedVersion) ? "Установлено" : "Не установлено"} · {getRequiredJavaLabel(selectedVersion)}</span></span>
                 <span className="text-muted"><Icon name="down" size={14}/></span>
               </button>
               {versionOpen && <section ref={versionPopover} id="version-picker" aria-label="Выбор версии игры" className={`${popoverSurface} @container h-[380px] w-[440px] overflow-x-hidden overflow-y-auto`}>
@@ -1831,7 +1825,11 @@ export default function App() {
           </>}
           <div className="w-[190px] shrink-0">
             {!isLaunching && !downloadProgress ? (
-              <button onClick={() => void handleLaunch()} className={`${primary} h-[46px] w-full gap-2 tracking-[0.07em]`}><Icon name="play" size={19}/>ИГРАТЬ</button>
+              isVersionInstalled(selectedLoader, selectedVersion) ? (
+                <button onClick={() => void handleLaunch()} className={`${primary} h-[46px] w-full gap-2 tracking-[0.07em]`}><Icon name="play" size={19}/>ИГРАТЬ</button>
+              ) : (
+                <button onClick={() => void handleDownloadOnly()} className={`${primary} h-[46px] w-full gap-2 tracking-[0.07em]`}><Icon name="download" size={18}/>ЗАГРУЗИТЬ</button>
+              )
             ) : (
               <div className="relative flex h-[46px] w-full min-w-0 items-center justify-between overflow-hidden rounded-[10px] border border-edge bg-carbon px-3">
                 <div className="absolute inset-y-0 left-0 border-b-2 border-accent bg-accent/25 transition-[width] duration-150" style={{ width: `${pct}%` }} role="progressbar" aria-valuenow={pct}/>
