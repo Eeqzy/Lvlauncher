@@ -78,15 +78,38 @@ fn config_file_path(app_handle: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("config.json"))
 }
 
-pub fn launcher_profiles_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
+pub fn legacy_app_data_profiles_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
     let dir = app_handle
         .path()
         .app_data_dir()
         .map_err(|e| format!("Не удалось получить app_data_dir: {}", e))?
         .join("profiles");
+    Ok(dir)
+}
+
+pub fn profiles_dir_for_game(game_dir: &std::path::Path) -> Result<PathBuf, String> {
+    let dir = game_dir.join("profiles");
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Не удалось создать папку профилей: {}", e))?;
     Ok(dir)
+}
+
+pub fn launcher_profiles_dir(
+    app_handle: &AppHandle,
+    game_dir: Option<&str>,
+) -> Result<PathBuf, String> {
+    let resolved_game_dir = if let Some(dir) = game_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        PathBuf::from(dir)
+    } else {
+        let cfg = load_config_inner(app_handle).unwrap_or_default();
+        let cfg_dir = cfg.game_dir.trim();
+        if !cfg_dir.is_empty() {
+            PathBuf::from(cfg_dir)
+        } else {
+            default_game_dir_inner(app_handle)?
+        }
+    };
+    profiles_dir_for_game(&resolved_game_dir)
 }
 
 pub fn default_game_dir_inner(app_handle: &AppHandle) -> Result<PathBuf, String> {
@@ -98,8 +121,12 @@ pub fn default_game_dir_inner(app_handle: &AppHandle) -> Result<PathBuf, String>
 }
 
 #[tauri::command]
-pub fn get_profiles_dir(app_handle: AppHandle) -> Result<String, String> {
-    launcher_profiles_dir(&app_handle).map(|p| p.to_string_lossy().to_string())
+pub fn get_profiles_dir(
+    app_handle: AppHandle,
+    game_dir: Option<String>,
+) -> Result<String, String> {
+    launcher_profiles_dir(&app_handle, game_dir.as_deref())
+        .map(|p| p.to_string_lossy().to_string())
 }
 
 #[tauri::command]

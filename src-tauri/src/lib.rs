@@ -354,16 +354,20 @@ pub fn run() {
             // Run legacy instance migration asynchronously after the window is created
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                if let (Ok(cfg), Ok(profiles_root)) = (
-                    config::load_config_inner(&handle),
-                    config::launcher_profiles_dir(&handle),
-                ) {
-                    let base = cfg.game_dir.trim().to_string();
-                    if !base.is_empty() {
-                        let base_path = std::path::PathBuf::from(&base);
+                if let Ok(cfg) = config::load_config_inner(&handle) {
+                    let base_path = {
+                        let base = cfg.game_dir.trim();
+                        if !base.is_empty() {
+                            Some(std::path::PathBuf::from(base))
+                        } else {
+                            config::default_game_dir_inner(&handle).ok()
+                        }
+                    };
+                    if let Some(base_path) = base_path {
+                        let legacy_profiles = config::legacy_app_data_profiles_dir(&handle).ok();
                         let _ = mods_manager::migrate_legacy_instances_inner(
                             &base_path,
-                            &profiles_root,
+                            legacy_profiles.as_deref(),
                         );
                     }
                 }
@@ -387,6 +391,7 @@ pub fn run() {
             mods_manager::delete_mod,
             mods_manager::install_local_mod,
             mods_manager::migrate_legacy_instances,
+            mods_manager::ensure_profile_mods_dir,
             modrinth::search_modrinth_mods,
             modrinth::get_modrinth_project,
             modrinth::get_modrinth_versions,

@@ -133,16 +133,30 @@ export async function getDefaultGameDir(): Promise<string> {
   }
 }
 
-export async function getProfilesDir(): Promise<string> {
+export async function getProfilesDir(gameDir?: string): Promise<string> {
   if (!isTauriRuntime()) {
-    return "C:\\Users\\Player\\AppData\\Roaming\\com.lvlauncher.desktop\\profiles";
-  }
-  try {
-    return await invoke<string>("get_profiles_dir");
-  } catch {
-    const base = await appDataDir();
+    const base =
+      gameDir?.trim() || "C:\\Users\\Player\\AppData\\Roaming\\.lvlauncher\\minecraft";
     return join(base, "profiles");
   }
+  try {
+    return await invoke<string>("get_profiles_dir", {
+      gameDir: gameDir?.trim() || null,
+    });
+  } catch {
+    const base = gameDir?.trim() || (await getDefaultGameDir());
+    return join(base, "profiles");
+  }
+}
+
+export async function ensureProfileModsDir(
+  gameDir: string,
+  instanceId: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return join(gameDir, "profiles", instanceId, "mods");
+  }
+  return invoke<string>("ensure_profile_mods_dir", { gameDir, instanceId });
 }
 
 // Versions & Loader listings

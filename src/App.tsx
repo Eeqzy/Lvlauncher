@@ -11,6 +11,7 @@ import {
   deleteMod,
   downloadMinecraftVersion,
   findJavaInstallations,
+  ensureProfileModsDir,
   getDefaultGameDir,
   getInstalledMods,
   getInstalledVersions,
@@ -684,7 +685,7 @@ export default function App() {
     loader: "Fabric" as Loader,
   });
 
-  // Derived active instance (profiles/<id> lives in launcher app_data_dir; gameDir is used directly)
+  // Derived active instance (profiles/<id> lives inside <game_dir>/profiles)
   const [profilesDir, setProfilesDir] = useState("");
   const activeInstance = instances.find(i => i.id === activeInstanceId) ?? instances[0];
   const selectedVersion = activeInstance.mc_version;
@@ -840,13 +841,13 @@ export default function App() {
         }
 
         try {
-          const [cfg, defaultDir, profDir] = await Promise.all([
+          const [cfg, defaultDir] = await Promise.all([
             loadConfig(),
             getDefaultGameDir(),
-            getProfilesDir(),
           ]);
 
           const resolvedDir = cfg.game_dir?.trim() || defaultDir;
+          const profDir = await getProfilesDir(resolvedDir);
           setProfilesDir(profDir);
           const resolvedLoader = (loaders.find(l => l.toLowerCase() === cfg.selected_loader.toLowerCase()) ?? "Fabric") as Loader;
           const resolvedVersion = cfg.selected_version?.trim() || "1.21.4";
@@ -885,6 +886,7 @@ export default function App() {
           void (async () => {
             try {
               await migrateLegacyInstances(resolvedDir);
+              await ensureProfileModsDir(resolvedDir, loadedActiveId);
             } catch (e) {
               writeLog("WARN", `Ошибка миграции профилей: ${String(e)}`);
             }
@@ -1247,12 +1249,21 @@ export default function App() {
     try { await openGameFolder(joinPath(activeInstanceDir, "mods")); } catch (e) { setNotice(`Не удалось открыть папку сборки: ${String(e)}`); }
   }
 
+  async function syncProfilesDirForGameDir(nextDir: string) {
+    const trimmed = nextDir.trim();
+    if (!trimmed) return;
+    const nextProfilesDir = await getProfilesDir(trimmed);
+    setProfilesDir(nextProfilesDir);
+    await ensureProfileModsDir(trimmed, activeInstance.id);
+  }
+
   async function handlePickGameDir() {
     if (!isTauriRuntime()) return;
     try {
       const picked = await pickFolder(gameDir || undefined);
       if (picked) {
         setGameDir(picked);
+        await syncProfilesDirForGameDir(picked);
         await persistConfig({ game_dir: picked });
         setNotice(`Папка игры изменена: ${picked}`);
       }
@@ -2116,7 +2127,7 @@ export default function App() {
           </div>
           <div className={`${surface} space-y-3 p-4`}>
             <h2 className="flex items-center gap-2 text-[15px] font-semibold"><span className="text-muted"><Icon name="folder"/></span><label htmlFor="game-dir">Папка игры</label></h2>
-            <div className="flex flex-wrap gap-2"><input id="game-dir" className={`${inputClass} min-w-[min(100%,225px)] flex-1 font-mono`} value={gameDir} onChange={e => setGameDir(e.target.value)}/><button className={control} onClick={() => void handlePickGameDir()}>Изменить</button></div>
+            <div className="flex flex-wrap gap-2"><input id="game-dir" className={`${inputClass} min-w-[min(100%,225px)] flex-1 font-mono`} value={gameDir} onChange={e => setGameDir(e.target.value)} onBlur={() => { if (isTauriRuntime() && gameDir.trim()) void syncProfilesDirForGameDir(gameDir).catch(e => writeLog("WARN", `Не удалось обновить папку профилей: ${String(e)}`)); }} onKeyDown={e => { if (e.key === "Enter" && isTauriRuntime() && gameDir.trim()) void syncProfilesDirForGameDir(gameDir).catch(err => writeLog("WARN", `Не удалось обновить папку профилей: ${String(err)}`)); }}/><button className={control} onClick={() => void handlePickGameDir()}>Изменить</button></div>
           </div>
           <div className={`${surface} space-y-2 p-4`}>
             <h2 className="mb-3 flex items-center gap-2 text-[15px] font-semibold"><span className="text-muted"><Icon name="cube"/></span>Настройки Java</h2>

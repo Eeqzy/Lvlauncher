@@ -1,4 +1,4 @@
-use crate::config::launcher_profiles_dir;
+use crate::config::profiles_dir_for_game;
 use crate::downloader::{current_os_name, is_rule_allowed, maven_coord_to_path};
 use crate::mods_manager::{minecraft_game_dir, profile_mods_dir};
 use serde::{Deserialize, Serialize};
@@ -677,7 +677,7 @@ pub async fn launch_minecraft(
 
     let resolved_profile_mods_dir: Option<PathBuf> = match (
         resolved_instance_id.as_deref(),
-        launcher_profiles_dir(&app_handle),
+        profiles_dir_for_game(&game_path),
     ) {
         (Some(inst_id), Ok(profiles_root)) => {
             let dir = profile_mods_dir(&profiles_root, inst_id)?;

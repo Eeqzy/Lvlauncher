@@ -1,4 +1,4 @@
-use crate::config::launcher_profiles_dir;
+use crate::config::{legacy_app_data_profiles_dir, profiles_dir_for_game};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::fs::{self, File};
@@ -49,97 +49,69 @@ pub fn minecraft_game_dir(game_dir: &Path) -> PathBuf {
     game_dir.to_path_buf()
 }
 
-fn move_user_data_if_missing(src: &Path, dst: &Path) {
+fn copy_tree_if_missing(src: &Path, dst: &Path) {
     if !src.exists() || is_link_or_junction(src) {
         return;
     }
     if src.is_dir() {
-        if dst.is_dir() {
-            if let Ok(entries) = fs::read_dir(src) {
-                for entry in entries.flatten() {
-                    let from = entry.path();
-                    let to = dst.join(entry.file_name());
-                    if !to.exists() {
-                        move_user_data_if_missing(&from, &to);
-                    }
-                }
-            }
-        } else if !dst.exists() {
-            if let Some(parent) = dst.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if fs::rename(src, dst).is_err() {
-                let _ = fs::create_dir_all(dst);
-                if let Ok(entries) = fs::read_dir(src) {
-                    for entry in entries.flatten() {
-                        let from = entry.path();
-                        let to = dst.join(entry.file_name());
-                        move_user_data_if_missing(&from, &to);
-                    }
-                }
+        let _ = fs::create_dir_all(dst);
+        if let Ok(entries) = fs::read_dir(src) {
+            for entry in entries.flatten() {
+                let from = entry.path();
+                let to = dst.join(entry.file_name());
+                copy_tree_if_missing(&from, &to);
             }
         }
     } else if src.is_file() && !dst.exists() {
         if let Some(parent) = dst.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if fs::rename(src, dst).is_err() {
-            let _ = fs::copy(src, dst);
-        }
+        let _ = fs::copy(src, dst);
     }
 }
 
-/// Safely migrates legacy `<game_dir>/profiles/<id>/mods` and `<game_dir>/instances/<id>/mods`
-/// into `<profiles_root>/<id>/mods` (inside launcher app_data_dir) without creating `minecraft/`.
-pub fn migrate_legacy_instances_inner(game_dir: &Path, profiles_root: &Path) -> Result<(), String> {
-    if !game_dir.is_dir() {
-        return Ok(());
-    }
+/// Safely migrates legacy profiles from `app_data_dir()/profiles` and `<game_dir>/instances/<id>/mods`
+/// into `<game_dir>/profiles/<id>/mods` without overwriting existing files or touching `<game_dir>/mods`.
+pub fn migrate_legacy_instances_inner(
+    game_dir: &Path,
+    legacy_app_data_profiles: Option<&Path>,
+) -> Result<(), String> {
+    let profiles_root = profiles_dir_for_game(game_dir)?;
 
-    let _ = fs::create_dir_all(profiles_root);
-
-    // 1. Migrate legacy <game_dir>/profiles/<id>/mods -> <profiles_root>/<id>/mods
-    let legacy_profiles_dir = game_dir.join("profiles");
-    if legacy_profiles_dir.is_dir()
-        && !is_link_or_junction(&legacy_profiles_dir)
-        && legacy_profiles_dir != profiles_root
-    {
-        if let Ok(entries) = fs::read_dir(&legacy_profiles_dir) {
-            for entry in entries.flatten() {
-                let inst_path = entry.path();
-                if !inst_path.is_dir() || is_link_or_junction(&inst_path) {
-                    continue;
-                }
-                let Some(inst_id) = inst_path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
-                    continue;
-                };
-                if validate_safe_filename(&inst_id).is_err() {
-                    continue;
-                }
-                let legacy_mods = inst_path.join("mods");
-                if legacy_mods.is_dir() && !is_link_or_junction(&legacy_mods) {
-                    let target_mods = profiles_root.join(&inst_id).join("mods");
-                    let _ = fs::create_dir_all(&target_mods);
-                    if let Ok(mod_entries) = fs::read_dir(&legacy_mods) {
-                        for mod_entry in mod_entries.flatten() {
-                            let from = mod_entry.path();
-                            if !from.is_file() {
-                                continue;
-                            }
-                            if let Some(name) = from.file_name().and_then(|n| n.to_str()) {
-                                if is_mod_file_name(name) {
-                                    let to = target_mods.join(name);
-                                    move_user_data_if_missing(&from, &to);
-                                }
-                            }
-                        }
+    // 1. Copy legacy app_data_dir()/profiles/<id> -> <game_dir>/profiles/<id> (never overwrite existing files)
+    if let Some(legacy_profiles_dir) = legacy_app_data_profiles {
+        if legacy_profiles_dir.is_dir()
+            && !is_link_or_junction(legacy_profiles_dir)
+            && legacy_profiles_dir != profiles_root
+        {
+            if let Ok(entries) = fs::read_dir(legacy_profiles_dir) {
+                for entry in entries.flatten() {
+                    let inst_path = entry.path();
+                    if !inst_path.is_dir() || is_link_or_junction(&inst_path) {
+                        continue;
                     }
+                    let Some(inst_id) = inst_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string())
+                    else {
+                        continue;
+                    };
+                    if validate_safe_filename(&inst_id).is_err() {
+                        continue;
+                    }
+                    let target_inst = profiles_root.join(&inst_id);
+                    copy_tree_if_missing(&inst_path, &target_inst);
                 }
             }
         }
     }
 
-    // 2. Migrate legacy instances/<id>/mods -> <profiles_root>/<id>/mods and remove junctions
+    if !game_dir.is_dir() {
+        return Ok(());
+    }
+
+    // 2. Migrate legacy instances/<id>/mods -> <game_dir>/profiles/<id>/mods and remove junctions
     let instances_dir = game_dir.join("instances");
     if !instances_dir.is_dir() {
         return Ok(());
@@ -230,8 +202,17 @@ pub fn migrate_legacy_instances_inner(game_dir: &Path, profiles_root: &Path) -> 
 
 #[tauri::command]
 pub fn migrate_legacy_instances(base_dir: String, app_handle: AppHandle) -> Result<(), String> {
-    let profiles_root = launcher_profiles_dir(&app_handle)?;
-    migrate_legacy_instances_inner(Path::new(&base_dir), &profiles_root)
+    let legacy_dir = legacy_app_data_profiles_dir(&app_handle).ok();
+    migrate_legacy_instances_inner(Path::new(&base_dir), legacy_dir.as_deref())
+}
+
+#[tauri::command]
+pub fn ensure_profile_mods_dir(game_dir: String, instance_id: String) -> Result<String, String> {
+    let profiles_root = profiles_dir_for_game(Path::new(&game_dir))?;
+    let mods_dir = profile_mods_dir(&profiles_root, &instance_id)?;
+    fs::create_dir_all(&mods_dir)
+        .map_err(|e| format!("Не удалось создать папку модов профиля: {}", e))?;
+    Ok(mods_dir.to_string_lossy().to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
