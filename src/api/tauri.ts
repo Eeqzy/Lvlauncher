@@ -249,13 +249,6 @@ export async function installLocalMod(
   return invoke<string>("install_local_mod", { gameDir, sourcePath });
 }
 
-export async function syncProfileMods(
-  baseDir: string,
-  instanceId: string
-): Promise<void> {
-  return invoke<void>("sync_profile_mods", { baseDir, instanceId });
-}
-
 export async function migrateLegacyInstances(
   baseDir: string
 ): Promise<void> {

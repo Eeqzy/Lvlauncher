@@ -1,6 +1,6 @@
 use crate::config::launcher_profiles_dir;
 use crate::downloader::{current_os_name, is_rule_allowed, maven_coord_to_path};
-use crate::mods_manager::{is_profile_mods_synced, minecraft_game_dir, sync_profile_mods_inner};
+use crate::mods_manager::{minecraft_game_dir, profile_mods_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -522,6 +522,55 @@ const MODERN_G1GC_FLAGS: &[&str] = &[
     "-XX:G1HeapRegionSize=32M",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoaderKind {
+    Fabric,
+    Quilt,
+    Forge,
+    NeoForge,
+    Other,
+}
+
+fn detect_loader_kind(version_id: &str, main_class: &str) -> LoaderKind {
+    let ver = version_id.to_lowercase();
+    let mc = main_class.to_lowercase();
+
+    if mc.contains("quiltmc") || ver.contains("quilt") {
+        LoaderKind::Quilt
+    } else if mc.contains("fabricmc") || ver.contains("fabric") {
+        LoaderKind::Fabric
+    } else if mc.contains("neoforge") || ver.contains("neoforge") {
+        LoaderKind::NeoForge
+    } else if ver.contains("forge")
+        || mc.contains("forge")
+        || mc.contains("cpw.mods.bootstraplauncher")
+        || mc.contains("cpw.mods.modlauncher")
+    {
+        LoaderKind::Forge
+    } else {
+        LoaderKind::Other
+    }
+}
+
+fn collect_active_mod_jars(mods_dir: &Path) -> Vec<PathBuf> {
+    let mut jars = Vec::new();
+    if let Ok(entries) = fs::read_dir(mods_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".jar") {
+                    jars.push(path);
+                }
+            }
+        }
+    }
+    jars.sort();
+    jars
+}
+
 fn hash_str_sha1(value: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(value.as_bytes());
@@ -532,6 +581,9 @@ fn hash_str_sha1(value: &str) -> String {
 struct LaunchArgsMeta {
     version_id: String,
     game_dir: String,
+    instance_id: String,
+    profile_mods_dir: String,
+    mods_arg_hash: String,
     java_path: String,
     ram_mb: u32,
     username: String,
@@ -608,13 +660,7 @@ pub async fn launch_minecraft(
 
     let game_path = PathBuf::from(&game_dir);
     let effective_game_dir = minecraft_game_dir(&game_path);
-    let mods_dir = effective_game_dir.join("mods");
-    if !mods_dir.is_dir() {
-        fs::create_dir_all(&mods_dir)
-            .map_err(|e| format!("Ошибка создания папки mods {:?}: {}", mods_dir, e))?;
-    }
 
-    // Only sync mods on launch if they are NOT already up-to-date for the active profile (<1ms check)
     let resolved_instance_id = instance_id
         .as_deref()
         .map(str::trim)
@@ -628,13 +674,40 @@ pub async fn launch_minecraft(
                 .and_then(|n| n.to_str())
                 .map(|s| s.to_string())
         });
-    if let Some(inst_id) = resolved_instance_id.as_deref() {
-        if let Ok(profiles_root) = launcher_profiles_dir(&app_handle) {
-            if !is_profile_mods_synced(&game_path, &profiles_root, inst_id) {
-                sync_profile_mods_inner(&game_path, &profiles_root, inst_id)?;
-            }
+
+    let resolved_profile_mods_dir: Option<PathBuf> = match (
+        resolved_instance_id.as_deref(),
+        launcher_profiles_dir(&app_handle),
+    ) {
+        (Some(inst_id), Ok(profiles_root)) => {
+            let dir = profile_mods_dir(&profiles_root, inst_id)?;
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("Ошибка создания папки модов профиля {:?}: {}", dir, e))?;
+            Some(dir)
         }
-    }
+        _ => None,
+    };
+
+    let profile_mods_dir_str = resolved_profile_mods_dir
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let is_forge_like_version = version_id.to_lowercase().contains("forge");
+    let mods_arg_value_for_meta = if is_forge_like_version {
+        resolved_profile_mods_dir
+            .as_deref()
+            .map(|dir| {
+                collect_active_mod_jars(dir)
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     let version_dir = game_path.join("versions").join(&version_id);
     let json_path = version_dir.join(format!("{}.json", version_id));
@@ -648,6 +721,9 @@ pub async fn launch_minecraft(
     let expected_meta = LaunchArgsMeta {
         version_id: version_id.clone(),
         game_dir: effective_game_dir.to_string_lossy().to_string(),
+        instance_id: resolved_instance_id.clone().unwrap_or_default(),
+        profile_mods_dir: profile_mods_dir_str.clone(),
+        mods_arg_hash: hash_str_sha1(&mods_arg_value_for_meta),
         java_path: java_path.clone(),
         ram_mb,
         username: username.clone(),
@@ -771,6 +847,19 @@ pub async fn launch_minecraft(
 
     cmd_args.push(format!("-Djava.library.path={}", natives_str));
 
+    let loader_kind = detect_loader_kind(&version_id, &cache.main_class);
+    if !profile_mods_dir_str.is_empty() {
+        match loader_kind {
+            LoaderKind::Fabric => {
+                cmd_args.push(format!("-Dfabric.modsFolder={}", profile_mods_dir_str));
+            }
+            LoaderKind::Quilt => {
+                cmd_args.push(format!("-Dloader.modsDir={}", profile_mods_dir_str));
+            }
+            _ => {}
+        }
+    }
+
     let mut has_cp = false;
     for arg in &cache.jvm_arg_templates {
         let sub = substitute_vars(arg, &vars);
@@ -792,6 +881,21 @@ pub async fn launch_minecraft(
         .map(|arg| substitute_vars(arg, &vars))
         .collect();
     cmd_args.extend(sanitize_game_args(raw_game_args));
+
+    if matches!(loader_kind, LoaderKind::Forge | LoaderKind::NeoForge) {
+        if let Some(dir) = resolved_profile_mods_dir.as_deref() {
+            let active_jars = collect_active_mod_jars(dir);
+            if !active_jars.is_empty() {
+                let joined = active_jars
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                cmd_args.push("--mods".to_string());
+                cmd_args.push(joined);
+            }
+        }
+    }
 
     let mut cmd = Command::new(&java_path);
     if java_major >= 9 {

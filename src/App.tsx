@@ -39,7 +39,6 @@ import {
   searchModrinthMods,
   setActiveAccount,
   startMicrosoftOauth,
-  syncProfileMods,
   toggleMaximizeLauncherWindow,
   toggleMod as toggleModApi,
   type Account as BackendAccount,
@@ -886,9 +885,8 @@ export default function App() {
           void (async () => {
             try {
               await migrateLegacyInstances(resolvedDir);
-              await syncProfileMods(resolvedDir, loadedActiveId);
             } catch (e) {
-              writeLog("WARN", `Ошибка миграции/синхронизации профилей: ${String(e)}`);
+              writeLog("WARN", `Ошибка миграции профилей: ${String(e)}`);
             }
           })();
 
@@ -1133,7 +1131,6 @@ export default function App() {
           }
         }
         if (added > 0) {
-          await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
           setNotice(`Добавлено модов в «${activeInstance.name}»: ${added}.`);
           await refreshInstalledMods();
         }
@@ -1150,15 +1147,7 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [gameDir, activeInstanceDir, activeInstance.id, activeInstance.name, refreshInstalledMods, writeLog]);
-
-  // Sync profile mods whenever active instance changes
-  useEffect(() => {
-    if (!hydrated || !isTauriRuntime() || !gameDir || !activeInstance.id) return;
-    void syncProfileMods(gameDir, activeInstance.id).catch(e => {
-      writeLog("WARN", `Ошибка синхронизации модов профиля: ${String(e)}`);
-    });
-  }, [hydrated, gameDir, activeInstance.id, writeLog]);
+  }, [activeInstanceDir, activeInstance.name, refreshInstalledMods, writeLog]);
 
   // Modrinth search (debounced)
   const runModrinthSearch = useCallback(async () => {
@@ -1254,8 +1243,8 @@ export default function App() {
   }
 
   async function handleOpenInstanceFolder() {
-    if (!isTauriRuntime() || !gameDir) return;
-    try { await openGameFolder(joinPath(gameDir, "mods")); } catch (e) { setNotice(`Не удалось открыть папку сборки: ${String(e)}`); }
+    if (!isTauriRuntime() || !activeInstanceDir) return;
+    try { await openGameFolder(joinPath(activeInstanceDir, "mods")); } catch (e) { setNotice(`Не удалось открыть папку сборки: ${String(e)}`); }
   }
 
   async function handlePickGameDir() {
@@ -1492,7 +1481,6 @@ export default function App() {
 
     try {
       await toggleModApi(activeInstanceDir, prevFileName);
-      await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
     } catch (e) {
       setInstalledMods(list =>
         list.map(m =>
@@ -1534,7 +1522,6 @@ export default function App() {
     }
     setSelectedMods([]);
     setModal(null);
-    await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
     setNotice(`Удалено модов: ${targets.length}.`);
     await refreshInstalledMods();
   }
@@ -1543,7 +1530,6 @@ export default function App() {
     if (!pendingDelete || !isTauriRuntime()) return;
     try {
       await deleteMod(activeInstanceDir, pendingDelete.file_name);
-      await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
       setInstalledMods(list => list.filter(m => m.file_name !== pendingDelete.file_name));
       setSelectedMods(list => list.filter(f => f !== pendingDelete.file_name));
       setNotice(`Мод «${pendingDelete.name}» удалён.`);
@@ -1569,7 +1555,6 @@ export default function App() {
         }
       }
       if (added > 0) {
-        await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
         setNotice(`Добавлено модов: ${added}.`);
         await refreshInstalledMods();
       }
@@ -1617,7 +1602,6 @@ export default function App() {
       setNotice(`Установлено: ${files.join(", ")}`);
       writeLog("INFO", `Modrinth (${category}): установлено ${files.join(", ")}`);
       if (category === "mod") {
-        await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
         await refreshInstalledMods();
       }
     } catch (e) {

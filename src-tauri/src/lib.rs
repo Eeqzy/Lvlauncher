@@ -365,21 +365,6 @@ pub fn run() {
                             &base_path,
                             &profiles_root,
                         );
-                        if let Some(active_id) = cfg.active_instance_id.as_deref() {
-                            if !active_id.trim().is_empty()
-                                && !mods_manager::is_profile_mods_synced(
-                                    &base_path,
-                                    &profiles_root,
-                                    active_id,
-                                )
-                            {
-                                let _ = mods_manager::sync_profile_mods_inner(
-                                    &base_path,
-                                    &profiles_root,
-                                    active_id,
-                                );
-                            }
-                        }
                     }
                 }
             });
@@ -401,7 +386,6 @@ pub fn run() {
             mods_manager::toggle_mod,
             mods_manager::delete_mod,
             mods_manager::install_local_mod,
-            mods_manager::sync_profile_mods,
             mods_manager::migrate_legacy_instances,
             modrinth::search_modrinth_mods,
             modrinth::get_modrinth_project,
