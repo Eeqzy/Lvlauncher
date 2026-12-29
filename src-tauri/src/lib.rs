@@ -68,6 +68,13 @@ async fn get_loader_versions(
 ) -> Result<Vec<LoaderInfo>, String> {
     let loader_norm = loader.trim().to_lowercase();
     let mc = mc_version.trim();
+    if !mc.is_empty()
+        && !mc
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+    {
+        return Err(format!("Некорректная версия Minecraft: {}", mc));
+    }
 
     let versions = match loader_norm.as_str() {
         "fabric" => {
@@ -347,14 +354,30 @@ pub fn run() {
             // Run legacy instance migration asynchronously after the window is created
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                if let Ok(cfg) = config::load_config_inner(&handle) {
+                if let (Ok(cfg), Ok(profiles_root)) = (
+                    config::load_config_inner(&handle),
+                    config::launcher_profiles_dir(&handle),
+                ) {
                     let base = cfg.game_dir.trim().to_string();
                     if !base.is_empty() {
                         let base_path = std::path::PathBuf::from(&base);
-                        let _ = mods_manager::migrate_legacy_instances_inner(&base_path);
+                        let _ = mods_manager::migrate_legacy_instances_inner(
+                            &base_path,
+                            &profiles_root,
+                        );
                         if let Some(active_id) = cfg.active_instance_id.as_deref() {
-                            if !active_id.trim().is_empty() {
-                                let _ = mods_manager::sync_profile_mods_inner(&base_path, active_id);
+                            if !active_id.trim().is_empty()
+                                && !mods_manager::is_profile_mods_synced(
+                                    &base_path,
+                                    &profiles_root,
+                                    active_id,
+                                )
+                            {
+                                let _ = mods_manager::sync_profile_mods_inner(
+                                    &base_path,
+                                    &profiles_root,
+                                    active_id,
+                                );
                             }
                         }
                     }
@@ -386,6 +409,8 @@ pub fn run() {
             modrinth::install_modrinth_mod,
             config::load_config,
             config::save_config,
+            config::get_profiles_dir,
+            config::get_default_game_dir,
             auth::add_offline_account,
             auth::refresh_microsoft_account,
             auth::remove_account,

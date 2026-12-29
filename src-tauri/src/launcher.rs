@@ -1,7 +1,9 @@
+use crate::config::launcher_profiles_dir;
 use crate::downloader::{current_os_name, is_rule_allowed, maven_coord_to_path};
-use crate::mods_manager::{minecraft_game_dir, sync_profile_mods_inner};
+use crate::mods_manager::{is_profile_mods_synced, minecraft_game_dir, sync_profile_mods_inner};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha1::{Digest, Sha1};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
@@ -513,16 +515,80 @@ fn detect_java_major_from_release(java_path: &str) -> Option<u32> {
 
 const MODERN_G1GC_FLAGS: &[&str] = &[
     "-XX:+UseG1GC",
-    "-XX:+ParallelRefProcEnabled",
-    "-XX:MaxGCPauseMillis=200",
     "-XX:+UnlockExperimentalVMOptions",
-    "-XX:+DisableExplicitGC",
-    "-XX:G1NewSizePercent=30",
-    "-XX:G1MaxNewSizePercent=40",
-    "-XX:G1HeapRegionSize=8M",
+    "-XX:G1NewSizePercent=20",
     "-XX:G1ReservePercent=20",
-    "-XX:InitiatingHeapOccupancyPercent=15",
+    "-XX:MaxGCPauseMillis=50",
+    "-XX:G1HeapRegionSize=32M",
 ];
+
+fn hash_str_sha1(value: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(value.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct LaunchArgsMeta {
+    version_id: String,
+    game_dir: String,
+    java_path: String,
+    ram_mb: u32,
+    username: String,
+    uuid: String,
+    token_hash: String,
+    profile_mtime_secs: u64,
+}
+
+fn spawn_and_monitor(
+    mut cmd: Command,
+    java_path: &str,
+    effective_game_dir: &Path,
+    app_handle: AppHandle,
+) -> Result<(), String> {
+    cmd.current_dir(effective_game_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Ошибка запуска Java ({}): {}", java_path, e))?;
+
+    if let Some(stdout) = child.stdout.take() {
+        let handle = app_handle.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let _ = handle.emit("game-log", line);
+            }
+        });
+    }
+
+    if let Some(stderr) = child.stderr.take() {
+        let handle = app_handle.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let _ = handle.emit("game-log", line);
+            }
+        });
+    }
+
+    // Keep waiting in background so zombie processes are reaped
+    let handle = app_handle.clone();
+    tokio::spawn(async move {
+        if let Ok(status) = child.wait().await {
+            let _ = handle.emit(
+                "game-log",
+                format!("[LVLauncher] Minecraft exited with status: {}", status),
+            );
+        }
+    });
+
+    Ok(())
+}
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -538,12 +604,17 @@ pub async fn launch_minecraft(
     ram_mb: u32,
     app_handle: AppHandle,
 ) -> Result<(), String> {
+    validate_safe_segment(&version_id)?;
+
     let game_path = PathBuf::from(&game_dir);
     let effective_game_dir = minecraft_game_dir(&game_path);
-    fs::create_dir_all(&effective_game_dir)
-        .map_err(|e| format!("Ошибка создания папки игры {:?}: {}", effective_game_dir, e))?;
+    let mods_dir = effective_game_dir.join("mods");
+    if !mods_dir.is_dir() {
+        fs::create_dir_all(&mods_dir)
+            .map_err(|e| format!("Ошибка создания папки mods {:?}: {}", mods_dir, e))?;
+    }
 
-    // Sync active profile mods into <base_dir>/minecraft/mods (no junctions)
+    // Only sync mods on launch if they are NOT already up-to-date for the active profile (<1ms check)
     let resolved_instance_id = instance_id
         .as_deref()
         .map(str::trim)
@@ -558,15 +629,49 @@ pub async fn launch_minecraft(
                 .map(|s| s.to_string())
         });
     if let Some(inst_id) = resolved_instance_id.as_deref() {
-        sync_profile_mods_inner(&game_path, inst_id)?;
+        if let Ok(profiles_root) = launcher_profiles_dir(&app_handle) {
+            if !is_profile_mods_synced(&game_path, &profiles_root, inst_id) {
+                sync_profile_mods_inner(&game_path, &profiles_root, inst_id)?;
+            }
+        }
     }
 
     let version_dir = game_path.join("versions").join(&version_id);
     let json_path = version_dir.join(format!("{}.json", version_id));
     let verified_marker = version_dir.join(".verified");
     let cache_path = version_dir.join("launch_cache.json");
+    let args_file_path = version_dir.join("launch_args.txt");
+    let args_meta_path = version_dir.join("launch_args.meta");
     let natives_dir = version_dir.join("natives");
     let current_mtime = file_mtime_secs(&json_path);
+
+    let expected_meta = LaunchArgsMeta {
+        version_id: version_id.clone(),
+        game_dir: effective_game_dir.to_string_lossy().to_string(),
+        java_path: java_path.clone(),
+        ram_mb,
+        username: username.clone(),
+        uuid: uuid.clone(),
+        token_hash: hash_str_sha1(&access_token),
+        profile_mtime_secs: current_mtime,
+    };
+
+    // Instant launch fast-path: spawn javaw.exe with @launch_args.txt immediately
+    if verified_marker.is_file()
+        && cache_path.is_file()
+        && args_file_path.is_file()
+        && args_meta_path.is_file()
+    {
+        if let Ok(raw_meta) = fs::read_to_string(&args_meta_path) {
+            if let Ok(saved_meta) = serde_json::from_str::<LaunchArgsMeta>(&raw_meta) {
+                if saved_meta == expected_meta {
+                    let mut cmd = Command::new(&java_path);
+                    cmd.arg(format!("@{}", args_file_path.to_string_lossy()));
+                    return spawn_and_monitor(cmd, &java_path, &effective_game_dir, app_handle);
+                }
+            }
+        }
+    }
 
     let cached_profile: Option<LaunchCache> =
         if verified_marker.is_file() && cache_path.is_file() && natives_dir.is_dir() {
@@ -690,8 +795,10 @@ pub async fn launch_minecraft(
 
     let mut cmd = Command::new(&java_path);
     if java_major >= 9 {
-        let args_file_path = version_dir.join("launch_args.txt");
         if write_args_file(&args_file_path, &cmd_args).is_ok() {
+            if let Ok(meta_bytes) = serde_json::to_vec(&expected_meta) {
+                let _ = fs::write(&args_meta_path, meta_bytes);
+            }
             cmd.arg(format!("@{}", args_file_path.to_string_lossy()));
         } else {
             cmd.args(&cmd_args);
@@ -700,46 +807,5 @@ pub async fn launch_minecraft(
         cmd.args(&cmd_args);
     }
 
-    cmd.current_dir(&effective_game_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Ошибка запуска Java ({}): {}", java_path, e))?;
-
-    if let Some(stdout) = child.stdout.take() {
-        let handle = app_handle.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = handle.emit("game-log", line);
-            }
-        });
-    }
-
-    if let Some(stderr) = child.stderr.take() {
-        let handle = app_handle.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = handle.emit("game-log", line);
-            }
-        });
-    }
-
-    // Keep waiting in background so zombie processes are reaped
-    let handle = app_handle.clone();
-    tokio::spawn(async move {
-        if let Ok(status) = child.wait().await {
-            let _ = handle.emit(
-                "game-log",
-                format!("[LVLauncher] Minecraft exited with status: {}", status),
-            );
-        }
-    });
-
-    Ok(())
+    spawn_and_monitor(cmd, &java_path, &effective_game_dir, app_handle)
 }

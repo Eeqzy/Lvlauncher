@@ -18,6 +18,7 @@ import {
   getMinecraftVersions,
   getModrinthProject,
   getModrinthVersions,
+  getProfilesDir,
   installLoader,
   installLocalMod,
   installModrinthMod,
@@ -207,6 +208,29 @@ function resolveLaunchVersionId(loader: Loader, mcVersion: string, loaderVersion
     case "OptiFine": return `${mcVersion}-OptiFine_${loaderVersion}`;
     default: return mcVersion;
   }
+}
+
+function findInstalledVersionId(
+  loader: Loader,
+  mcVersion: string,
+  loaderVersion: string,
+  installed: string[]
+): string | null {
+  if (loader === "Vanilla") {
+    return installed.includes(mcVersion) ? mcVersion : null;
+  }
+  if (loaderVersion) {
+    const exact = resolveLaunchVersionId(loader, mcVersion, loaderVersion);
+    if (installed.includes(exact)) return exact;
+  }
+  const mcLow = mcVersion.toLowerCase();
+  const loaderLow = loader.toLowerCase();
+  return (
+    installed.find(id => {
+      const low = id.toLowerCase();
+      return low.includes(mcLow) && low.includes(loaderLow);
+    }) ?? null
+  );
 }
 
 function joinPath(base: string, ...parts: string[]): string {
@@ -661,12 +685,13 @@ export default function App() {
     loader: "Fabric" as Loader,
   });
 
-  // Derived active instance (profiles/<id> stores only mods; gameDir/minecraft is shared)
+  // Derived active instance (profiles/<id> lives in launcher app_data_dir; gameDir is used directly)
+  const [profilesDir, setProfilesDir] = useState("");
   const activeInstance = instances.find(i => i.id === activeInstanceId) ?? instances[0];
   const selectedVersion = activeInstance.mc_version;
   const selectedLoader = (loaders.find(l => l.toLowerCase() === activeInstance.loader.toLowerCase()) ?? "Vanilla") as Loader;
-  const activeInstanceDir = gameDir ? joinPath(gameDir, "profiles", activeInstance.id) : "";
-  const minecraftGameDir = gameDir ? joinPath(gameDir, "minecraft") : "";
+  const activeInstanceDir = profilesDir ? joinPath(profilesDir, activeInstance.id) : "";
+  const minecraftGameDir = gameDir;
 
   // Versions & loaders from backend
   const [mcVersions, setMcVersions] = useState<MinecraftVersion[]>(readCachedMcVersions);
@@ -816,12 +841,14 @@ export default function App() {
         }
 
         try {
-          const [cfg, defaultDir] = await Promise.all([
+          const [cfg, defaultDir, profDir] = await Promise.all([
             loadConfig(),
             getDefaultGameDir(),
+            getProfilesDir(),
           ]);
 
           const resolvedDir = cfg.game_dir?.trim() || defaultDir;
+          setProfilesDir(profDir);
           const resolvedLoader = (loaders.find(l => l.toLowerCase() === cfg.selected_loader.toLowerCase()) ?? "Fabric") as Loader;
           const resolvedVersion = cfg.selected_version?.trim() || "1.21.4";
 
@@ -1222,13 +1249,13 @@ export default function App() {
   const closeVersion = () => { setVersionOpen(false); versionTrigger.current?.focus(); };
 
   async function handleOpenGameFolder() {
-    if (!isTauriRuntime()) return;
-    try { await openGameFolder(minecraftGameDir || gameDir); } catch (e) { setNotice(`Не удалось открыть папку: ${String(e)}`); }
+    if (!isTauriRuntime() || !gameDir) return;
+    try { await openGameFolder(gameDir); } catch (e) { setNotice(`Не удалось открыть папку: ${String(e)}`); }
   }
 
   async function handleOpenInstanceFolder() {
-    if (!isTauriRuntime() || !activeInstanceDir) return;
-    try { await openGameFolder(activeInstanceDir); } catch (e) { setNotice(`Не удалось открыть папку сборки: ${String(e)}`); }
+    if (!isTauriRuntime() || !gameDir) return;
+    try { await openGameFolder(joinPath(gameDir, "mods")); } catch (e) { setNotice(`Не удалось открыть папку сборки: ${String(e)}`); }
   }
 
   async function handlePickGameDir() {
@@ -1341,14 +1368,55 @@ export default function App() {
       return;
     }
 
-    // Instant visual feedback before any async work
+    // Fire the Rust launch command FIRST before any React state updates or animations
+    const fastVersionId = findInstalledVersionId(
+      selectedLoader,
+      selectedVersion,
+      loaderVersion,
+      installedVersions
+    );
+    const launchPromise = fastVersionId
+      ? launchMinecraft({
+          javaPath,
+          versionId: fastVersionId,
+          gameDir,
+          instanceDir: activeInstanceDir || null,
+          instanceId: activeInstance.id,
+          username: activeAccount.username,
+          uuid: activeAccount.uuid,
+          accessToken: activeAccount.access_token,
+          ramMb: ram,
+        })
+      : null;
+
+    // Instant visual feedback in parallel with JVM process spawn
     setAccountOpen(false);
     setVersionOpen(false);
     setIsLaunching(true);
-    setDownloadProgress({ stage: "Подготовка файлов...", file: versionName, current: 1, total: 1, percent: 100 });
-    writeLog("INFO", `Подготовка к запуску ${versionName} (${ram} МБ ОЗУ)...`);
+    setDownloadProgress({
+      stage: "Запуск игры...",
+      file: fastVersionId ?? versionName,
+      current: 1,
+      total: 1,
+      percent: 100,
+    });
+    writeLog("INFO", `Запуск ${fastVersionId ?? versionName} (${ram} МБ ОЗУ)...`);
 
     try {
+      if (launchPromise && fastVersionId) {
+        try {
+          await launchPromise;
+          setNotice(`Minecraft ${fastVersionId} запущен.`);
+          if (closeOnLaunch) {
+            await minimizeLauncherWindow();
+          }
+          return;
+        } catch (fastErr) {
+          writeLog("WARN", `Быстрый запуск не удался, проверяем файлы: ${String(fastErr)}`);
+        }
+      }
+
+      setDownloadProgress({ stage: "Подготовка файлов...", file: versionName, current: 0, total: 1, percent: 0 });
       await downloadMinecraftVersion(selectedVersion, gameDir);
 
       let targetVersionId = selectedVersion;
@@ -1370,9 +1438,8 @@ export default function App() {
 
       getInstalledVersions(gameDir).then(setInstalledVersions).catch(() => {});
 
-      setDownloadProgress({ stage: "Запуск Minecraft...", file: targetVersionId, current: 1, total: 1, percent: 100 });
+      setDownloadProgress({ stage: "Запуск игры...", file: targetVersionId, current: 1, total: 1, percent: 100 });
       writeLog("INFO", `Запуск Minecraft (${targetVersionId}) от имени ${activeAccount.username}...`);
-      const spawnStartedAt = Date.now();
       await launchMinecraft({
         javaPath,
         versionId: targetVersionId,
@@ -1386,11 +1453,6 @@ export default function App() {
       });
 
       setNotice(`Minecraft ${targetVersionId} запущен.`);
-      // Keep "Запуск Minecraft..." visible for at least 1.5s after JVM spawn
-      const elapsed = Date.now() - spawnStartedAt;
-      if (elapsed < 1500) {
-        await new Promise(resolve => window.setTimeout(resolve, 1500 - elapsed));
-      }
       if (closeOnLaunch) {
         await minimizeLauncherWindow();
       }
@@ -1873,15 +1935,15 @@ export default function App() {
                 <span className="min-w-0 flex-1"><strong className="block truncate text-sm leading-4">{selectedLoader} <span className="font-mono">{selectedVersion}</span></strong><span className="block truncate text-xs text-muted">{isVersionInstalled(selectedLoader, selectedVersion) ? "Установлено" : "Не установлено"}</span></span>
                 <span className="text-muted"><Icon name="down" size={14}/></span>
               </button>
-              {versionOpen && <section ref={versionPopover} id="version-picker" aria-label="Выбор версии игры" className={`${popoverSurface} @container h-[380px] w-[440px] overflow-x-hidden overflow-y-auto`}>
+              {versionOpen && <section ref={versionPopover} id="version-picker" aria-label="Выбор версии игры" onClick={e => e.stopPropagation()} onPointerDown={e => e.stopPropagation()} className={`${popoverSurface} @container h-[380px] w-[440px] overflow-x-hidden overflow-y-auto`}>
                 <div className="mb-1 flex h-8 shrink-0 items-center justify-between gap-2 pl-2"><h2 className="text-sm">Выбор версии игры</h2><button className={`${iconButton} h-8!`} onClick={closeVersion}><Icon name="x" size={15}/></button></div>
                 <div className="mb-2 flex shrink-0 items-center gap-2"><Search value={versionSearch} onChange={setVersionSearch} placeholder="Поиск версии…"/><Checkbox compact small checked={flags.snapshots} onChange={() => setFlags(f => ({ ...f, snapshots: !f.snapshots }))} label="Снапшоты" text="Снапшоты"/></div>
-                <div className="mb-2 grid shrink-0 grid-cols-3 gap-0.5 rounded-[9px] border border-edge bg-carbon p-1 @min-[385px]:grid-cols-[repeat(6,minmax(max-content,1fr))]">{loaders.map(l => <button key={l} aria-pressed={!versionQuery.length && loaderFilter === l} className={`h-7 shrink-0 rounded-[7px] px-1.5 text-[11px] font-medium ${!versionQuery.length && loaderFilter === l ? selectedClass : "text-muted hover:bg-hover"}`} onClick={() => { setVersionSearch(""); setLoaderFilter(l); }}>{l}</button>)}</div>
+                <div className="mb-2 grid shrink-0 grid-cols-3 gap-0.5 rounded-[9px] border border-edge bg-carbon p-1 @min-[385px]:grid-cols-[repeat(6,minmax(max-content,1fr))]">{loaders.map(l => <button key={l} aria-pressed={!versionQuery.length && loaderFilter === l} className={`h-7 shrink-0 rounded-[7px] px-1.5 text-[11px] font-medium ${!versionQuery.length && loaderFilter === l ? selectedClass : "text-muted hover:bg-hover"}`} onClick={e => { e.stopPropagation(); setVersionSearch(""); setLoaderFilter(l); }}>{l}</button>)}</div>
                 <div className="min-h-11 flex-1 space-y-1 overflow-x-hidden overflow-y-auto overscroll-contain p-1">
                   {versionRows.length === 0 && <p className="px-2 py-3 text-sm text-muted">Версии не найдены.</p>}
                   {versionRows.map(({ loader, version, installed }) => {
                     const active = selectedLoader === loader && selectedVersion === version;
-                    return <button key={`${loader}-${version}`} aria-pressed={active} onClick={() => { updateActiveInstance({ loader: loader.toLowerCase(), mc_version: version, loader_version: "" }); setVersionOpen(false); }} className={`flex min-h-10 w-full items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-2 py-1 text-left text-sm hover:bg-hover ${active ? "border-accent/55 bg-accent/14 text-warm" : "border-transparent bg-carbon"}`}>
+                    return <button key={`${loader}-${version}`} aria-pressed={active} onClick={e => { e.stopPropagation(); updateActiveInstance({ loader: loader.toLowerCase(), mc_version: version, loader_version: "" }); }} className={`flex min-h-10 w-full items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-2 py-1 text-left text-sm hover:bg-hover ${active ? "border-accent/55 bg-accent/14 text-warm" : "border-transparent bg-carbon"}`}>
                       <span className="flex min-w-0 items-center gap-2 font-medium">
                         {installed && <span className="size-1.5 shrink-0 rounded-full bg-[#6eac82]"/>}
                         <span className="truncate">{loader} <span className="font-mono">{version}</span></span>

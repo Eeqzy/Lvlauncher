@@ -17,6 +17,18 @@ fn validate_safe_filename(file_name: &str) -> Result<&str, String> {
     }
 }
 
+fn validate_safe_id(id: &str) -> Result<&str, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!("Некорректный идентификатор Modrinth: {}", id));
+    }
+    Ok(trimmed)
+}
+
 const MODRINTH_API_BASE: &str = "https://api.modrinth.com/v2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,7 +215,8 @@ pub async fn search_modrinth_mods(
 
 #[tauri::command]
 pub async fn get_modrinth_project(project_id: String) -> Result<ModrinthProjectDetail, String> {
-    let url = format!("{}/project/{}", MODRINTH_API_BASE, project_id);
+    let safe_id = validate_safe_id(&project_id)?;
+    let url = format!("{}/project/{}", MODRINTH_API_BASE, safe_id);
     crate::http::send_with_fallback(|c| {
         let u = url.clone();
         async move { c.get(&u).send().await }
@@ -233,7 +246,8 @@ pub async fn get_modrinth_versions(
         params.push(("game_versions", json!([mc_version.trim()]).to_string()));
     }
 
-    let url = format!("{}/project/{}/version", MODRINTH_API_BASE, project_id);
+    let safe_id = validate_safe_id(&project_id)?;
+    let url = format!("{}/project/{}/version", MODRINTH_API_BASE, safe_id);
     let versions: Vec<ModrinthVersionInfo> = crate::http::send_with_fallback(|c| {
         let u = url.clone();
         let p = params.clone();
@@ -307,7 +321,8 @@ fn install_project_recursive<'a>(
         }
 
         let chosen = if let Some(vid) = version_id.filter(|v| !v.trim().is_empty()) {
-            let url = format!("{}/version/{}", MODRINTH_API_BASE, vid);
+            let safe_vid = validate_safe_id(vid)?;
+            let url = format!("{}/version/{}", MODRINTH_API_BASE, safe_vid);
             crate::http::send_with_fallback(|c| {
                 let u = url.clone();
                 async move { c.get(&u).send().await }
@@ -333,7 +348,8 @@ fn install_project_recursive<'a>(
                 params.push(("game_versions", json!([mc_version.trim()]).to_string()));
             }
 
-            let url = format!("{}/project/{}/version", MODRINTH_API_BASE, project_id);
+            let safe_pid = validate_safe_id(project_id)?;
+            let url = format!("{}/project/{}/version", MODRINTH_API_BASE, safe_pid);
             let versions: Vec<ProjectVersion> = crate::http::send_with_fallback(|c| {
                 let u = url.clone();
                 let p = params.clone();

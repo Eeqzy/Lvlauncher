@@ -123,10 +123,26 @@ export function isTauriRuntime(): boolean {
 
 export async function getDefaultGameDir(): Promise<string> {
   if (!isTauriRuntime()) {
-    return "C:\\Users\\Player\\AppData\\Roaming\\.lvlauncher";
+    return "C:\\Users\\Player\\AppData\\Roaming\\.lvlauncher\\minecraft";
   }
-  const base = await appDataDir();
-  return join(base, ".lvlauncher");
+  try {
+    return await invoke<string>("get_default_game_dir");
+  } catch {
+    const base = await appDataDir();
+    return join(base, ".lvlauncher", "minecraft");
+  }
+}
+
+export async function getProfilesDir(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "C:\\Users\\Player\\AppData\\Roaming\\com.lvlauncher.desktop\\profiles";
+  }
+  try {
+    return await invoke<string>("get_profiles_dir");
+  } catch {
+    const base = await appDataDir();
+    return join(base, "profiles");
+  }
 }
 
 // Versions & Loader listings

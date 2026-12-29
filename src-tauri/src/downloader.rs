@@ -6,7 +6,30 @@ use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+fn validate_safe_segment(segment: &str) -> Result<&str, String> {
+    let path = Path::new(segment);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(segment),
+        _ => Err(format!("Небезопасный идентификатор пути: {}", segment)),
+    }
+}
+
+fn validate_safe_rel_path(rel: &str) -> Result<&str, String> {
+    let path = Path::new(rel);
+    if path.is_absolute() || rel.trim().is_empty() {
+        return Err(format!("Небезопасный относительный путь: {}", rel));
+    }
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => return Err(format!("Небезопасный относительный путь: {}", rel)),
+        }
+    }
+    Ok(rel)
+}
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
@@ -281,6 +304,9 @@ fn collect_vanilla_library_tasks(libraries: &[Value], game_dir: &Path) -> Vec<Do
                 artifact.get("path").and_then(|v| v.as_str()),
                 artifact.get("url").and_then(|v| v.as_str()),
             ) {
+                if validate_safe_rel_path(path).is_err() {
+                    continue;
+                }
                 let sha1 = artifact
                     .get("sha1")
                     .and_then(|v| v.as_str())
@@ -296,6 +322,9 @@ fn collect_vanilla_library_tasks(libraries: &[Value], game_dir: &Path) -> Vec<Do
             }
         } else if let Some(name) = lib.get("name").and_then(|v| v.as_str()) {
             if let Ok(rel_path) = maven_coord_to_path(name) {
+                if validate_safe_rel_path(&rel_path).is_err() {
+                    continue;
+                }
                 let base_url = lib
                     .get("url")
                     .and_then(|v| v.as_str())
@@ -554,6 +583,7 @@ pub async fn download_minecraft_version(
     force_repair: Option<bool>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
+    validate_safe_segment(&version_id)?;
     let game_path = PathBuf::from(&game_dir);
 
     if !force_repair.unwrap_or(false) && is_version_verified(&game_path, &version_id, true) {
@@ -714,6 +744,7 @@ async fn install_maven_profile_loader(
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or("В профиле лоадера отсутствует поле id")?;
+    validate_safe_segment(profile_id)?;
 
     let version_dir = game_path.join("versions").join(profile_id);
     fs::create_dir_all(&version_dir)
@@ -733,6 +764,7 @@ async fn install_maven_profile_loader(
                 None => continue,
             };
             let rel_path = maven_coord_to_path(name)?;
+            validate_safe_rel_path(&rel_path)?;
             let base = lib
                 .get("url")
                 .and_then(|v| v.as_str())
@@ -824,6 +856,8 @@ pub async fn install_loader(
     force_repair: Option<bool>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
+    validate_safe_segment(&mc_version)?;
+    validate_safe_segment(&loader_version)?;
     let game_path = PathBuf::from(&game_dir);
     let loader_key = loader.to_lowercase();
 

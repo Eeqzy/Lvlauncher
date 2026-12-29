@@ -78,6 +78,35 @@ fn config_file_path(app_handle: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("config.json"))
 }
 
+pub fn launcher_profiles_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Не удалось получить app_data_dir: {}", e))?
+        .join("profiles");
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Не удалось создать папку профилей: {}", e))?;
+    Ok(dir)
+}
+
+pub fn default_game_dir_inner(app_handle: &AppHandle) -> Result<PathBuf, String> {
+    let base = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Не удалось получить app_data_dir: {}", e))?;
+    Ok(base.join(".lvlauncher").join("minecraft"))
+}
+
+#[tauri::command]
+pub fn get_profiles_dir(app_handle: AppHandle) -> Result<String, String> {
+    launcher_profiles_dir(&app_handle).map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn get_default_game_dir(app_handle: AppHandle) -> Result<String, String> {
+    default_game_dir_inner(&app_handle).map(|p| p.to_string_lossy().to_string())
+}
+
 pub fn load_config_inner(app_handle: &AppHandle) -> Result<LauncherConfig, String> {
     let path = config_file_path(app_handle)?;
     if !path.is_file() {

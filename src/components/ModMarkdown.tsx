@@ -19,6 +19,64 @@ async function openExternalLink(href?: string) {
   window.open(trimmed, "_blank", "noopener,noreferrer");
 }
 
+const FORBIDDEN_TAGS = new Set([
+  "script",
+  "iframe",
+  "object",
+  "embed",
+  "style",
+  "link",
+  "meta",
+  "base",
+  "form",
+  "input",
+  "button",
+  "textarea",
+  "select",
+  "svg",
+  "math",
+]);
+
+function sanitizeHastNode(node: any) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node.children)) {
+    node.children = node.children.filter((child: any) => {
+      if (child?.type === "element" && typeof child.tagName === "string") {
+        if (FORBIDDEN_TAGS.has(child.tagName.toLowerCase())) return false;
+      }
+      return true;
+    });
+    for (const child of node.children) {
+      sanitizeHastNode(child);
+    }
+  }
+  if (node.properties && typeof node.properties === "object") {
+    for (const key of Object.keys(node.properties)) {
+      const lower = key.toLowerCase();
+      if (lower.startsWith("on") || lower === "srcdoc") {
+        delete node.properties[key];
+      } else if (lower === "href" || lower === "src") {
+        const val = String(node.properties[key] ?? "").trim();
+        if (/^(javascript|vbscript|data):/i.test(val)) {
+          delete node.properties[key];
+        }
+      }
+    }
+  }
+}
+
+function rehypeStripUnsafe() {
+  return (tree: any) => {
+    sanitizeHastNode(tree);
+  };
+}
+
+function safeUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  if (/^(https?:|mailto:|#)/i.test(trimmed)) return trimmed;
+  return "";
+}
+
 export function ModMarkdown({ content, className = "" }: { content: string; className?: string }) {
   return (
     <div
@@ -26,7 +84,8 @@ export function ModMarkdown({ content, className = "" }: { content: string; clas
     >
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeRaw]}
+        rehypePlugins={[rehypeRaw, rehypeStripUnsafe]}
+        urlTransform={safeUrlTransform}
         components={{
           a: ({ href, children, ...props }) => (
             <a

@@ -1,8 +1,10 @@
+use crate::config::launcher_profiles_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use tauri::AppHandle;
 use zip::ZipArchive;
 
 fn validate_safe_filename(file_name: &str) -> Result<&str, String> {
@@ -37,26 +39,90 @@ fn is_link_or_junction(path: &Path) -> bool {
     }
 }
 
-pub fn profile_mods_dir(base_dir: &Path, instance_id: &str) -> Result<PathBuf, String> {
+pub fn profile_mods_dir(profiles_root: &Path, instance_id: &str) -> Result<PathBuf, String> {
     validate_safe_filename(instance_id)?;
-    Ok(base_dir.join("profiles").join(instance_id).join("mods"))
+    Ok(profiles_root.join(instance_id).join("mods"))
 }
 
-pub fn minecraft_game_dir(base_dir: &Path) -> PathBuf {
-    base_dir.join("minecraft")
+/// Returns the user's selected game directory directly (no forced `/minecraft` subfolder).
+pub fn minecraft_game_dir(game_dir: &Path) -> PathBuf {
+    game_dir.to_path_buf()
 }
 
-/// Synchronizes `<base_dir>/profiles/<instance_id>/mods` -> `<base_dir>/minecraft/mods`.
-/// Removes mod files in `minecraft/mods` that do not belong to the active profile,
-/// and copies new or changed `.jar` / `.jar.disabled` files from the profile.
-pub fn sync_profile_mods_inner(base_dir: &Path, instance_id: &str) -> Result<(), String> {
-    let src_dir = profile_mods_dir(base_dir, instance_id)?;
-    let dst_dir = minecraft_game_dir(base_dir).join("mods");
+fn file_mtime_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn compute_mods_signature(dir: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if is_mod_file_name(name) {
+                    let meta = fs::metadata(&path).ok();
+                    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let mtime = meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    parts.push(format!("{}:{}:{}", name, len, mtime));
+                }
+            }
+        }
+    }
+    parts.sort();
+    parts.join("|")
+}
+
+fn sync_marker_path(profiles_root: &Path) -> PathBuf {
+    profiles_root.join(".active_sync")
+}
+
+fn format_sync_marker(game_dir: &Path, instance_id: &str, sig: &str) -> String {
+    format!("{}\n{}\n{}", instance_id, game_dir.to_string_lossy(), sig)
+}
+
+/// Fast check (<1ms) whether `<game_dir>/mods` is already synchronized with the active profile.
+pub fn is_profile_mods_synced(game_dir: &Path, profiles_root: &Path, instance_id: &str) -> bool {
+    let Ok(src_dir) = profile_mods_dir(profiles_root, instance_id) else {
+        return false;
+    };
+    let dst_dir = minecraft_game_dir(game_dir).join("mods");
+    if !dst_dir.is_dir() {
+        return false;
+    }
+    let marker_path = sync_marker_path(profiles_root);
+    let Ok(existing) = fs::read_to_string(&marker_path) else {
+        return false;
+    };
+    let expected = format_sync_marker(game_dir, instance_id, &compute_mods_signature(&src_dir));
+    existing == expected
+}
+
+/// Synchronizes `<profiles_root>/<instance_id>/mods` -> `<game_dir>/mods`.
+/// Stores all launcher state inside `profiles_root` (app_data_dir) so `game_dir` stays clean.
+pub fn sync_profile_mods_inner(
+    game_dir: &Path,
+    profiles_root: &Path,
+    instance_id: &str,
+) -> Result<(), String> {
+    let src_dir = profile_mods_dir(profiles_root, instance_id)?;
+    let dst_dir = minecraft_game_dir(game_dir).join("mods");
 
     fs::create_dir_all(&src_dir)
         .map_err(|e| format!("Ошибка создания папки модов профиля {:?}: {}", src_dir, e))?;
     fs::create_dir_all(&dst_dir)
-        .map_err(|e| format!("Ошибка создания папки minecraft/mods {:?}: {}", dst_dir, e))?;
+        .map_err(|e| format!("Ошибка создания папки mods {:?}: {}", dst_dir, e))?;
 
     let mut expected: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
     if let Ok(entries) = fs::read_dir(&src_dir) {
@@ -73,7 +139,7 @@ pub fn sync_profile_mods_inner(base_dir: &Path, instance_id: &str) -> Result<(),
         }
     }
 
-    // Remove mods from minecraft/mods that aren't in the active profile
+    // Remove mods from <game_dir>/mods that aren't in the active profile
     if let Ok(entries) = fs::read_dir(&dst_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -88,16 +154,13 @@ pub fn sync_profile_mods_inner(base_dir: &Path, instance_id: &str) -> Result<(),
         }
     }
 
-    // Copy missing or modified mods from profile into minecraft/mods
+    // Copy missing or modified mods from profile into <game_dir>/mods
     for (name, src_path) in expected {
         let dst_path = dst_dir.join(&name);
         let needs_copy = if dst_path.is_file() {
-            let src_meta = fs::metadata(&src_path).ok();
-            let dst_meta = fs::metadata(&dst_path).ok();
-            match (src_meta, dst_meta) {
-                (Some(sm), Some(dm)) => sm.len() != dm.len(),
-                _ => true,
-            }
+            let src_len = fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
+            let dst_len = fs::metadata(&dst_path).map(|m| m.len()).unwrap_or(0);
+            src_len != dst_len || file_mtime_secs(&src_path) > file_mtime_secs(&dst_path)
         } else {
             true
         };
@@ -107,6 +170,12 @@ pub fn sync_profile_mods_inner(base_dir: &Path, instance_id: &str) -> Result<(),
                 .map_err(|e| format!("Ошибка синхронизации мода {}: {}", name, e))?;
         }
     }
+
+    let sig = compute_mods_signature(&src_dir);
+    let _ = fs::write(
+        sync_marker_path(profiles_root),
+        format_sync_marker(game_dir, instance_id, &sig),
+    );
 
     Ok(())
 }
@@ -151,37 +220,58 @@ fn move_user_data_if_missing(src: &Path, dst: &Path) {
     }
 }
 
-/// Safely migrates legacy `instances/<id>/mods` -> `profiles/<id>/mods`,
-/// moves root user game data into `<base_dir>/minecraft` (without deleting existing data),
-/// and cleans up junction directories in `instances/`.
-pub fn migrate_legacy_instances_inner(base_dir: &Path) -> Result<(), String> {
-    if !base_dir.is_dir() {
+/// Safely migrates legacy `<game_dir>/profiles/<id>/mods` and `<game_dir>/instances/<id>/mods`
+/// into `<profiles_root>/<id>/mods` (inside launcher app_data_dir) without creating `minecraft/`.
+pub fn migrate_legacy_instances_inner(game_dir: &Path, profiles_root: &Path) -> Result<(), String> {
+    if !game_dir.is_dir() {
         return Ok(());
     }
 
-    let mc_dir = minecraft_game_dir(base_dir);
-    let profiles_dir = base_dir.join("profiles");
-    let _ = fs::create_dir_all(&mc_dir);
-    let _ = fs::create_dir_all(&profiles_dir);
+    let _ = fs::create_dir_all(profiles_root);
 
-    // 1. Safely move legacy user data from base_dir root into base_dir/minecraft
-    for folder in ["saves", "resourcepacks", "shaderpacks", "screenshots", "config", "data"] {
-        let src = base_dir.join(folder);
-        let dst = mc_dir.join(folder);
-        if src.is_dir() && !is_link_or_junction(&src) {
-            move_user_data_if_missing(&src, &dst);
+    // 1. Migrate legacy <game_dir>/profiles/<id>/mods -> <profiles_root>/<id>/mods
+    let legacy_profiles_dir = game_dir.join("profiles");
+    if legacy_profiles_dir.is_dir()
+        && !is_link_or_junction(&legacy_profiles_dir)
+        && legacy_profiles_dir != profiles_root
+    {
+        if let Ok(entries) = fs::read_dir(&legacy_profiles_dir) {
+            for entry in entries.flatten() {
+                let inst_path = entry.path();
+                if !inst_path.is_dir() || is_link_or_junction(&inst_path) {
+                    continue;
+                }
+                let Some(inst_id) = inst_path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+                    continue;
+                };
+                if validate_safe_filename(&inst_id).is_err() {
+                    continue;
+                }
+                let legacy_mods = inst_path.join("mods");
+                if legacy_mods.is_dir() && !is_link_or_junction(&legacy_mods) {
+                    let target_mods = profiles_root.join(&inst_id).join("mods");
+                    let _ = fs::create_dir_all(&target_mods);
+                    if let Ok(mod_entries) = fs::read_dir(&legacy_mods) {
+                        for mod_entry in mod_entries.flatten() {
+                            let from = mod_entry.path();
+                            if !from.is_file() {
+                                continue;
+                            }
+                            if let Some(name) = from.file_name().and_then(|n| n.to_str()) {
+                                if is_mod_file_name(name) {
+                                    let to = target_mods.join(name);
+                                    move_user_data_if_missing(&from, &to);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    for file in ["options.txt", "servers.dat"] {
-        let src = base_dir.join(file);
-        let dst = mc_dir.join(file);
-        if src.is_file() && !dst.exists() {
-            move_user_data_if_missing(&src, &dst);
-        }
-    }
 
-    // 2. Migrate legacy instances/<id>/mods -> profiles/<id>/mods and remove junctions
-    let instances_dir = base_dir.join("instances");
+    // 2. Migrate legacy instances/<id>/mods -> <profiles_root>/<id>/mods and remove junctions
+    let instances_dir = game_dir.join("instances");
     if !instances_dir.is_dir() {
         return Ok(());
     }
@@ -200,10 +290,10 @@ pub fn migrate_legacy_instances_inner(base_dir: &Path) -> Result<(), String> {
             continue;
         };
 
-        // Move mods into profiles/<inst_id>/mods
+        // Move mods into <profiles_root>/<inst_id>/mods
         let legacy_mods = inst_path.join("mods");
         if legacy_mods.is_dir() && !is_link_or_junction(&legacy_mods) {
-            let target_mods = profiles_dir.join(&inst_id).join("mods");
+            let target_mods = profiles_root.join(&inst_id).join("mods");
             let _ = fs::create_dir_all(&target_mods);
             if let Ok(mod_entries) = fs::read_dir(&legacy_mods) {
                 for mod_entry in mod_entries.flatten() {
@@ -234,7 +324,6 @@ pub fn migrate_legacy_instances_inner(base_dir: &Path) -> Result<(), String> {
             for child in children.flatten() {
                 let child_path = child.path();
                 if is_link_or_junction(&child_path) {
-                    // On Windows, fs::remove_dir removes a directory junction without deleting the target
                     let _ = fs::remove_dir(&child_path).or_else(|_| fs::remove_file(&child_path));
                 }
             }
@@ -245,7 +334,6 @@ pub fn migrate_legacy_instances_inner(base_dir: &Path) -> Result<(), String> {
             for child in children.flatten() {
                 let child_path = child.path();
                 if is_link_or_junction(&child_path) {
-                    // Safety net: never recurse into links
                     let _ = fs::remove_dir(&child_path);
                     continue;
                 }
@@ -272,13 +360,19 @@ pub fn migrate_legacy_instances_inner(base_dir: &Path) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn sync_profile_mods(base_dir: String, instance_id: String) -> Result<(), String> {
-    sync_profile_mods_inner(Path::new(&base_dir), &instance_id)
+pub fn sync_profile_mods(
+    base_dir: String,
+    instance_id: String,
+    app_handle: AppHandle,
+) -> Result<(), String> {
+    let profiles_root = launcher_profiles_dir(&app_handle)?;
+    sync_profile_mods_inner(Path::new(&base_dir), &profiles_root, &instance_id)
 }
 
 #[tauri::command]
-pub fn migrate_legacy_instances(base_dir: String) -> Result<(), String> {
-    migrate_legacy_instances_inner(Path::new(&base_dir))
+pub fn migrate_legacy_instances(base_dir: String, app_handle: AppHandle) -> Result<(), String> {
+    let profiles_root = launcher_profiles_dir(&app_handle)?;
+    migrate_legacy_instances_inner(Path::new(&base_dir), &profiles_root)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
