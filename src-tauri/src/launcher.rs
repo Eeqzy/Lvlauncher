@@ -1,4 +1,6 @@
 use crate::downloader::{current_os_name, is_rule_allowed, maven_coord_to_path};
+use crate::mods_manager::{minecraft_game_dir, sync_profile_mods_inner};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -22,173 +24,60 @@ fn validate_safe_segment(segment: &str) -> Result<&str, String> {
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-const SHARED_DIRS: &[&str] = &["saves", "resourcepacks", "shaderpacks", "screenshots"];
-const SHARED_FILES: &[&str] = &["options.txt", "servers.dat"];
-
-fn is_link_or_junction(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
+#[derive(Debug, Serialize, Deserialize)]
+struct LaunchCache {
+    version_id: String,
+    main_class: String,
+    classpath: String,
+    jvm_arg_templates: Vec<String>,
+    game_arg_templates: Vec<String>,
+    assets_index_name: String,
+    version_type: String,
+    profile_mtime_secs: u64,
 }
 
-fn create_dir_link(link_path: &Path, target_path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let output = std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &link_path.to_string_lossy(),
-                &target_path.to_string_lossy(),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| {
-                format!(
-                    "Ошибка создания Junction {:?} -> {:?}: {}",
-                    link_path, target_path, e
-                )
-            })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            return Err(format!(
-                "Команда mklink /J завершилась с ошибкой: {} {}",
-                stdout.trim(),
-                stderr.trim()
-            ));
-        }
-        Ok(())
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target_path, link_path).map_err(|e| {
-            format!(
-                "Ошибка создания symlink {:?} -> {:?}: {}",
-                link_path, target_path, e
-            )
-        })
-    }
+fn file_mtime_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
-fn move_dir_contents_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("Ошибка создания папки {:?}: {}", dst, e))?;
-    let entries = fs::read_dir(src).map_err(|e| format!("Ошибка чтения папки {:?}: {}", src, e))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Ошибка чтения элемента {:?}: {}", src, e))?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if from.is_dir() && !is_link_or_junction(&from) {
-            if to.is_dir() {
-                move_dir_contents_recursive(&from, &to)?;
-                let _ = fs::remove_dir(&from);
-            } else if !to.exists() {
-                if fs::rename(&from, &to).is_err() {
-                    move_dir_contents_recursive(&from, &to)?;
-                    let _ = fs::remove_dir_all(&from);
-                }
-            }
-        } else if !to.exists() && fs::rename(&from, &to).is_err() {
-            fs::copy(&from, &to)
-                .map_err(|e| format!("Ошибка копирования {:?} -> {:?}: {}", from, to, e))?;
-            let _ = fs::remove_file(&from);
+fn escape_java_argfile_token(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    let needs_quote = arg
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '#' | '\''));
+    if !needs_quote {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 8);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
         }
     }
-    Ok(())
+    out.push('"');
+    out
 }
 
-fn sync_shared_file(src: &Path, dst: &Path) -> Result<(), String> {
-    let src_exists = src.is_file();
-    let dst_exists = dst.is_file();
-
-    if !src_exists && !dst_exists {
-        return Ok(());
+fn write_args_file(path: &Path, args: &[String]) -> Result<(), String> {
+    let mut content = String::new();
+    for arg in args {
+        content.push_str(&escape_java_argfile_token(arg));
+        content.push('\n');
     }
-
-    if !src_exists && dst_exists {
-        if fs::hard_link(dst, src).is_err() {
-            fs::copy(dst, src)
-                .map_err(|e| format!("Ошибка переноса {:?} -> {:?}: {}", dst, src, e))?;
-        }
-        return Ok(());
-    }
-
-    if src_exists && !dst_exists {
-        if fs::hard_link(src, dst).is_err() {
-            fs::copy(src, dst)
-                .map_err(|e| format!("Ошибка копирования {:?} -> {:?}: {}", src, dst, e))?;
-        }
-        return Ok(());
-    }
-
-    // Both exist: keep the newer one in sync across game_dir and instance_dir
-    let src_mod = fs::metadata(src).and_then(|m| m.modified()).ok();
-    let dst_mod = fs::metadata(dst).and_then(|m| m.modified()).ok();
-    if let (Some(sm), Some(dm)) = (src_mod, dst_mod) {
-        if dm > sm {
-            let _ = fs::copy(dst, src);
-        } else if sm > dm {
-            let _ = fs::copy(src, dst);
-        }
-    }
-    Ok(())
-}
-
-fn sync_shared_instance_data(game_dir: &Path, instance_dir: &Path) -> Result<(), String> {
-    let same_dir = match (fs::canonicalize(game_dir), fs::canonicalize(instance_dir)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => game_dir == instance_dir,
-    };
-    if same_dir {
-        return Ok(());
-    }
-
-    for folder in SHARED_DIRS {
-        let target_dir = game_dir.join(folder);
-        let link_path = instance_dir.join(folder);
-
-        fs::create_dir_all(&target_dir)
-            .map_err(|e| format!("Ошибка создания общей папки {:?}: {}", target_dir, e))?;
-
-        if is_link_or_junction(&link_path) {
-            continue;
-        }
-
-        if link_path.exists() {
-            if link_path.is_dir() {
-                move_dir_contents_recursive(&link_path, &target_dir)?;
-                fs::remove_dir_all(&link_path)
-                    .map_err(|e| format!("Ошибка удаления старой папки {:?}: {}", link_path, e))?;
-            } else {
-                continue;
-            }
-        }
-
-        create_dir_link(&link_path, &target_dir)?;
-    }
-
-    for file_name in SHARED_FILES {
-        let src = game_dir.join(file_name);
-        let dst = instance_dir.join(file_name);
-        sync_shared_file(&src, &dst)?;
-    }
-
-    Ok(())
+    fs::write(path, content.as_bytes())
+        .map_err(|e| format!("Ошибка записи файла аргументов {:?}: {}", path, e))
 }
 
 struct MergedProfile {
@@ -642,6 +531,7 @@ pub async fn launch_minecraft(
     version_id: String,
     game_dir: String,
     instance_dir: Option<String>,
+    instance_id: Option<String>,
     username: String,
     uuid: String,
     access_token: String,
@@ -649,28 +539,77 @@ pub async fn launch_minecraft(
     app_handle: AppHandle,
 ) -> Result<(), String> {
     let game_path = PathBuf::from(&game_dir);
-    let effective_game_dir = match instance_dir
+    let effective_game_dir = minecraft_game_dir(&game_path);
+    fs::create_dir_all(&effective_game_dir)
+        .map_err(|e| format!("Ошибка создания папки игры {:?}: {}", effective_game_dir, e))?;
+
+    // Sync active profile mods into <base_dir>/minecraft/mods (no junctions)
+    let resolved_instance_id = instance_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(dir) => {
-            let path = PathBuf::from(dir);
-            fs::create_dir_all(&path)
-                .map_err(|e| format!("Ошибка создания папки сборки {:?}: {}", path, e))?;
-            sync_shared_instance_data(&game_path, &path)?;
-            path
+        .map(|s| s.to_string())
+        .or_else(|| {
+            instance_dir
+                .as_deref()
+                .map(Path::new)
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+        });
+    if let Some(inst_id) = resolved_instance_id.as_deref() {
+        sync_profile_mods_inner(&game_path, inst_id)?;
+    }
+
+    let version_dir = game_path.join("versions").join(&version_id);
+    let json_path = version_dir.join(format!("{}.json", version_id));
+    let verified_marker = version_dir.join(".verified");
+    let cache_path = version_dir.join("launch_cache.json");
+    let natives_dir = version_dir.join("natives");
+    let current_mtime = file_mtime_secs(&json_path);
+
+    let cached_profile: Option<LaunchCache> =
+        if verified_marker.is_file() && cache_path.is_file() && natives_dir.is_dir() {
+            fs::read_to_string(&cache_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<LaunchCache>(&raw).ok())
+                .filter(|c| c.version_id == version_id && c.profile_mtime_secs == current_mtime)
+        } else {
+            None
+        };
+
+    let cache = if let Some(c) = cached_profile {
+        c
+    } else {
+        let mut visited = HashSet::new();
+        let profile = load_and_merge_profile(&version_id, &game_path, &mut visited)?;
+        extract_natives(&profile.libraries, &game_path, &natives_dir)?;
+        let classpath = build_classpath(&profile.libraries, &game_path, &profile.jar_path);
+        let jvm_arg_templates = expand_argument_values(&profile.jvm_args);
+        let game_arg_templates = if !profile.game_args.is_empty() {
+            expand_argument_values(&profile.game_args)
+        } else if let Some(legacy) = profile.legacy_minecraft_args {
+            legacy.split_whitespace().map(|s| s.to_string()).collect()
+        } else {
+            Vec::new()
+        };
+
+        let built = LaunchCache {
+            version_id: version_id.clone(),
+            main_class: profile.main_class,
+            classpath,
+            jvm_arg_templates,
+            game_arg_templates,
+            assets_index_name: profile.assets_index_name,
+            version_type: profile.version_type,
+            profile_mtime_secs: current_mtime,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&built) {
+            let _ = fs::write(&cache_path, bytes);
         }
-        None => game_path.clone(),
+        built
     };
 
-    let mut visited = HashSet::new();
-    let profile = load_and_merge_profile(&version_id, &game_path, &mut visited)?;
-
-    let natives_dir = game_path.join("versions").join(&version_id).join("natives");
-    extract_natives(&profile.libraries, &game_path, &natives_dir)?;
-
-    let classpath = build_classpath(&profile.libraries, &game_path, &profile.jar_path);
     let assets_root = game_path.join("assets");
     let libraries_dir = game_path.join("libraries");
     let cp_sep = if cfg!(target_os = "windows") {
@@ -689,15 +628,15 @@ pub async fn launch_minecraft(
         ("${version_name}", &version_id),
         ("${game_directory}", &game_dir_str),
         ("${assets_root}", &assets_root_str),
-        ("${assets_index_name}", &profile.assets_index_name),
+        ("${assets_index_name}", &cache.assets_index_name),
         ("${auth_uuid}", &uuid),
         ("${auth_access_token}", &access_token),
         ("${user_type}", "msa"),
-        ("${version_type}", &profile.version_type),
+        ("${version_type}", &cache.version_type),
         ("${natives_directory}", &natives_str),
         ("${launcher_name}", "LVLauncher"),
-        ("${launcher_version}", "0.1.0"),
-        ("${classpath}", &classpath),
+        ("${launcher_version}", "0.2.2"),
+        ("${classpath}", &cache.classpath),
         ("${library_directory}", &libs_dir_str),
         ("${classpath_separator}", cp_sep),
         ("${clientid}", "0"),
@@ -711,9 +650,8 @@ pub async fn launch_minecraft(
     cmd_args.push(format!("-Xmx{}M", ram_mb));
     cmd_args.push(format!("-Xms{}M", min_ram));
 
-    let expanded_jvm = expand_argument_values(&profile.jvm_args);
     let java_major = detect_java_major_from_release(&java_path).unwrap_or(0);
-    let has_gc_flag = expanded_jvm.iter().any(|a| {
+    let has_gc_flag = cache.jvm_arg_templates.iter().any(|a| {
         a.contains("UseG1GC")
             || a.contains("UseZGC")
             || a.contains("UseShenandoahGC")
@@ -729,8 +667,8 @@ pub async fn launch_minecraft(
     cmd_args.push(format!("-Djava.library.path={}", natives_str));
 
     let mut has_cp = false;
-    for arg in expanded_jvm {
-        let sub = substitute_vars(&arg, &vars);
+    for arg in &cache.jvm_arg_templates {
+        let sub = substitute_vars(arg, &vars);
         if sub == "-cp" || sub == "-classpath" {
             has_cp = true;
         }
@@ -738,26 +676,31 @@ pub async fn launch_minecraft(
     }
     if !has_cp {
         cmd_args.push("-cp".to_string());
-        cmd_args.push(classpath.clone());
+        cmd_args.push(cache.classpath.clone());
     }
 
-    cmd_args.push(profile.main_class);
+    cmd_args.push(cache.main_class.clone());
 
-    let mut raw_game_args: Vec<String> = Vec::new();
-    if !profile.game_args.is_empty() {
-        for arg in expand_argument_values(&profile.game_args) {
-            raw_game_args.push(substitute_vars(&arg, &vars));
-        }
-    } else if let Some(legacy) = profile.legacy_minecraft_args {
-        for arg in legacy.split_whitespace() {
-            raw_game_args.push(substitute_vars(arg, &vars));
-        }
-    }
+    let raw_game_args: Vec<String> = cache
+        .game_arg_templates
+        .iter()
+        .map(|arg| substitute_vars(arg, &vars))
+        .collect();
     cmd_args.extend(sanitize_game_args(raw_game_args));
 
     let mut cmd = Command::new(&java_path);
-    cmd.args(&cmd_args)
-        .current_dir(&effective_game_dir)
+    if java_major >= 9 {
+        let args_file_path = version_dir.join("launch_args.txt");
+        if write_args_file(&args_file_path, &cmd_args).is_ok() {
+            cmd.arg(format!("@{}", args_file_path.to_string_lossy()));
+        } else {
+            cmd.args(&cmd_args);
+        }
+    } else {
+        cmd.args(&cmd_args);
+    }
+
+    cmd.current_dir(&effective_game_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]

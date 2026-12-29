@@ -95,10 +95,7 @@ struct ModDownloadProgress {
 }
 
 fn build_client() -> Result<Client, String> {
-    Client::builder()
-        .user_agent("LVLauncher/1.0")
-        .build()
-        .map_err(|e| format!("Ошибка создания HTTP-клиента: {}", e))
+    crate::http::build_client(false)
 }
 
 fn emit_mod_progress(app_handle: &AppHandle, file: &str, current: usize, total: usize) {
@@ -136,8 +133,6 @@ pub async fn search_modrinth_mods(
     offset: u32,
     project_type: Option<String>,
 ) -> Result<Vec<ModrinthProject>, String> {
-    let client = build_client()?;
-
     let ptype = match project_type
         .as_deref()
         .unwrap_or("mod")
@@ -172,41 +167,54 @@ pub async fn search_modrinth_mods(
         _ => "relevance".to_string(),
     };
 
-    let response: SearchResponse = client
-        .get(format!("{}/search", MODRINTH_API_BASE))
-        .query(&[
-            ("query", query),
-            ("limit", limit.clamp(1, 100).to_string()),
-            ("offset", offset.to_string()),
-            ("index", index),
-            ("facets", facets_json),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка запроса к Modrinth API: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("Modrinth API вернул ошибку: {}", e))?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора ответа Modrinth API: {}", e))?;
+    let search_url = format!("{}/search", MODRINTH_API_BASE);
+    let limit_str = limit.clamp(1, 100).to_string();
+    let offset_str = offset.to_string();
+    let response: SearchResponse = crate::http::send_with_fallback(|c| {
+        let u = search_url.clone();
+        let q = query.clone();
+        let l = limit_str.clone();
+        let o = offset_str.clone();
+        let idx = index.clone();
+        let f = facets_json.clone();
+        async move {
+            c.get(&u)
+                .query(&[
+                    ("query", q),
+                    ("limit", l),
+                    ("offset", o),
+                    ("index", idx),
+                    ("facets", f),
+                ])
+                .send()
+                .await
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка запроса к Modrinth API: {}", e))?
+    .error_for_status()
+    .map_err(|e| format!("Modrinth API вернул ошибку: {}", e))?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора ответа Modrinth API: {}", e))?;
 
     Ok(response.hits)
 }
 
 #[tauri::command]
 pub async fn get_modrinth_project(project_id: String) -> Result<ModrinthProjectDetail, String> {
-    let client = build_client()?;
     let url = format!("{}/project/{}", MODRINTH_API_BASE, project_id);
-    client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка запроса проекта {}: {}", project_id, e))?
-        .error_for_status()
-        .map_err(|e| format!("Modrinth вернул ошибку для проекта {}: {}", project_id, e))?
-        .json::<ModrinthProjectDetail>()
-        .await
-        .map_err(|e| format!("Ошибка разбора проекта {}: {}", project_id, e))
+    crate::http::send_with_fallback(|c| {
+        let u = url.clone();
+        async move { c.get(&u).send().await }
+    })
+    .await
+    .map_err(|e| format!("Ошибка запроса проекта {}: {}", project_id, e))?
+    .error_for_status()
+    .map_err(|e| format!("Modrinth вернул ошибку для проекта {}: {}", project_id, e))?
+    .json::<ModrinthProjectDetail>()
+    .await
+    .map_err(|e| format!("Ошибка разбора проекта {}: {}", project_id, e))
 }
 
 #[tauri::command]
@@ -215,7 +223,6 @@ pub async fn get_modrinth_versions(
     mc_version: String,
     loader: String,
 ) -> Result<Vec<ModrinthVersionInfo>, String> {
-    let client = build_client()?;
     let mut params: Vec<(&str, String)> = Vec::new();
     let loader_norm = loader.trim().to_lowercase();
     if !loader_norm.is_empty() && loader_norm != "vanilla" {
@@ -227,17 +234,18 @@ pub async fn get_modrinth_versions(
     }
 
     let url = format!("{}/project/{}/version", MODRINTH_API_BASE, project_id);
-    let versions: Vec<ModrinthVersionInfo> = client
-        .get(&url)
-        .query(&params)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка запроса версий {}: {}", project_id, e))?
-        .error_for_status()
-        .map_err(|e| format!("Modrinth вернул ошибку версий {}: {}", project_id, e))?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора версий {}: {}", project_id, e))?;
+    let versions: Vec<ModrinthVersionInfo> = crate::http::send_with_fallback(|c| {
+        let u = url.clone();
+        let p = params.clone();
+        async move { c.get(&u).query(&p).send().await }
+    })
+    .await
+    .map_err(|e| format!("Ошибка запроса версий {}: {}", project_id, e))?
+    .error_for_status()
+    .map_err(|e| format!("Modrinth вернул ошибку версий {}: {}", project_id, e))?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора версий {}: {}", project_id, e))?;
 
     Ok(versions.into_iter().take(40).collect())
 }
@@ -300,16 +308,17 @@ fn install_project_recursive<'a>(
 
         let chosen = if let Some(vid) = version_id.filter(|v| !v.trim().is_empty()) {
             let url = format!("{}/version/{}", MODRINTH_API_BASE, vid);
-            client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| format!("Ошибка запроса версии {}: {}", vid, e))?
-                .error_for_status()
-                .map_err(|e| format!("Modrinth вернул ошибку для версии {}: {}", vid, e))?
-                .json::<ProjectVersion>()
-                .await
-                .map_err(|e| format!("Ошибка разбора версии {}: {}", vid, e))?
+            crate::http::send_with_fallback(|c| {
+                let u = url.clone();
+                async move { c.get(&u).send().await }
+            })
+            .await
+            .map_err(|e| format!("Ошибка запроса версии {}: {}", vid, e))?
+            .error_for_status()
+            .map_err(|e| format!("Modrinth вернул ошибку для версии {}: {}", vid, e))?
+            .json::<ProjectVersion>()
+            .await
+            .map_err(|e| format!("Ошибка разбора версии {}: {}", vid, e))?
         } else {
             let mut params: Vec<(&str, String)> = Vec::new();
             let ptype = project_type.trim().to_lowercase();
@@ -325,17 +334,18 @@ fn install_project_recursive<'a>(
             }
 
             let url = format!("{}/project/{}/version", MODRINTH_API_BASE, project_id);
-            let versions: Vec<ProjectVersion> = client
-                .get(&url)
-                .query(&params)
-                .send()
-                .await
-                .map_err(|e| format!("Ошибка запроса версий проекта {}: {}", project_id, e))?
-                .error_for_status()
-                .map_err(|e| format!("Modrinth вернул ошибку для {}: {}", project_id, e))?
-                .json()
-                .await
-                .map_err(|e| format!("Ошибка разбора версий проекта {}: {}", project_id, e))?;
+            let versions: Vec<ProjectVersion> = crate::http::send_with_fallback(|c| {
+                let u = url.clone();
+                let p = params.clone();
+                async move { c.get(&u).query(&p).send().await }
+            })
+            .await
+            .map_err(|e| format!("Ошибка запроса версий проекта {}: {}", project_id, e))?
+            .error_for_status()
+            .map_err(|e| format!("Modrinth вернул ошибку для {}: {}", project_id, e))?
+            .json()
+            .await
+            .map_err(|e| format!("Ошибка разбора версий проекта {}: {}", project_id, e))?;
 
             versions.into_iter().next().ok_or_else(|| {
                 format!(
@@ -363,16 +373,18 @@ fn install_project_recursive<'a>(
         );
 
         if !dest.is_file() || dest.metadata().map(|m| m.len() == 0).unwrap_or(true) {
-            let bytes = client
-                .get(&file.url)
-                .send()
-                .await
-                .map_err(|e| format!("Ошибка загрузки файла {}: {}", file.filename, e))?
-                .error_for_status()
-                .map_err(|e| format!("HTTP ошибка при загрузке {}: {}", file.filename, e))?
-                .bytes()
-                .await
-                .map_err(|e| format!("Ошибка чтения байтов {}: {}", file.filename, e))?;
+            let file_url = file.url.clone();
+            let bytes = crate::http::send_with_fallback(|c| {
+                let u = file_url.clone();
+                async move { c.get(&u).send().await }
+            })
+            .await
+            .map_err(|e| format!("Ошибка загрузки файла {}: {}", file.filename, e))?
+            .error_for_status()
+            .map_err(|e| format!("HTTP ошибка при загрузке {}: {}", file.filename, e))?
+            .bytes()
+            .await
+            .map_err(|e| format!("Ошибка чтения байтов {}: {}", file.filename, e))?;
 
             fs::write(&dest, &bytes)
                 .map_err(|e| format!("Ошибка записи {}: {}", file.filename, e))?;

@@ -162,7 +162,7 @@ fn verify_sha1_bytes(bytes: &[u8], expected: &str) -> bool {
 }
 
 async fn download_file_verified(
-    client: &Client,
+    _client: &Client,
     url: &str,
     dest: &Path,
     expected_sha1: Option<&str>,
@@ -194,11 +194,13 @@ async fn download_file_verified(
             .map_err(|e| format!("Ошибка создания директории {:?}: {}", parent, e))?;
     }
 
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка загрузки {}: {}", url, e))?;
+    let url_owned = url.to_string();
+    let response = crate::http::send_with_fallback(|c| {
+        let u = url_owned.clone();
+        async move { c.get(&u).send().await }
+    })
+    .await
+    .map_err(|e| format!("Ошибка загрузки {}: {}", url, e))?;
 
     if !response.status().is_success() {
         return Err(format!(
@@ -244,10 +246,7 @@ pub fn maven_coord_to_path(coord: &str) -> Result<String, String> {
 }
 
 fn build_client() -> Result<Client, String> {
-    Client::builder()
-        .user_agent("LVLauncher/1.0")
-        .build()
-        .map_err(|e| format!("Ошибка создания HTTP-клиента: {}", e))
+    crate::http::build_client(false)
 }
 
 #[derive(Debug, Clone)]
@@ -565,14 +564,14 @@ pub async fn download_minecraft_version(
     let client = build_client()?;
 
     emit_progress(&app_handle, "manifest", "version_manifest_v2.json", 0, 1);
-    let manifest: VersionManifest = client
-        .get(MOJANG_MANIFEST_URL)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка запроса манифеста Mojang: {}", e))?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора манифеста Mojang: {}", e))?;
+    let manifest: VersionManifest = crate::http::send_with_fallback(|c| async move {
+        c.get(MOJANG_MANIFEST_URL).send().await
+    })
+    .await
+    .map_err(|e| format!("Ошибка запроса манифеста Mojang: {}", e))?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора манифеста Mojang: {}", e))?;
 
     let entry = manifest
         .versions
@@ -581,14 +580,16 @@ pub async fn download_minecraft_version(
         .ok_or_else(|| format!("Версия {} не найдена в манифесте Mojang", version_id))?;
 
     emit_progress(&app_handle, "manifest", &format!("{}.json", version_id), 0, 1);
-    let version_json: Value = client
-        .get(&entry.url)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка запроса JSON версии {}: {}", version_id, e))?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора JSON версии {}: {}", version_id, e))?;
+    let entry_url = entry.url.clone();
+    let version_json: Value = crate::http::send_with_fallback(|c| {
+        let u = entry_url.clone();
+        async move { c.get(&u).send().await }
+    })
+    .await
+    .map_err(|e| format!("Ошибка запроса JSON версии {}: {}", version_id, e))?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора JSON версии {}: {}", version_id, e))?;
 
     let version_dir = game_path.join("versions").join(&version_id);
     fs::create_dir_all(&version_dir)
@@ -698,14 +699,16 @@ async fn install_maven_profile_loader(
     app_handle: &AppHandle,
 ) -> Result<(), String> {
     emit_progress(app_handle, stage, "profile.json", 0, 1);
-    let profile_json: Value = client
-        .get(profile_url)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка запроса профиля {}: {}", profile_url, e))?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора профиля {}: {}", profile_url, e))?;
+    let profile_url_owned = profile_url.to_string();
+    let profile_json: Value = crate::http::send_with_fallback(|c| {
+        let u = profile_url_owned.clone();
+        async move { c.get(&u).send().await }
+    })
+    .await
+    .map_err(|e| format!("Ошибка запроса профиля {}: {}", profile_url, e))?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора профиля {}: {}", profile_url, e))?;
 
     let profile_id = profile_json
         .get("id")
@@ -907,14 +910,16 @@ pub async fn install_loader(
                 optifine_ver
             );
             emit_progress(&app_handle, "optifine", "adloadx", 0, 2);
-            let html = client
-                .get(&adload_url)
-                .send()
-                .await
-                .map_err(|e| format!("Ошибка запроса страницы OptiFine: {}", e))?
-                .text()
-                .await
-                .map_err(|e| format!("Ошибка чтения HTML OptiFine: {}", e))?;
+            let adload_owned = adload_url.clone();
+            let html = crate::http::send_with_fallback(|c| {
+                let u = adload_owned.clone();
+                async move { c.get(&u).send().await }
+            })
+            .await
+            .map_err(|e| format!("Ошибка запроса страницы OptiFine: {}", e))?
+            .text()
+            .await
+            .map_err(|e| format!("Ошибка чтения HTML OptiFine: {}", e))?;
 
             let re = Regex::new(r#"downloadx\?f=[^"'&\s]+&(?:amp;)?x=[^"'\s]+"#)
                 .map_err(|e| format!("Ошибка regex: {}", e))?;

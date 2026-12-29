@@ -1,6 +1,6 @@
 {
     "productName":  "LVLauncher",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "identifier":  "com.lvlauncher.desktop",
     "build":  {
                   "frontendDist":  "../dist",
@@ -20,7 +20,8 @@
                                     "transparent":  false,
                                     "dragDropEnabled":  true,
                                     "resizable":  true,
-                                    "fullscreen":  false
+                                    "fullscreen":  false,
+                                    "visible":  true
                                 }
                             ],
                 "security":  {

@@ -24,6 +24,7 @@ import {
   isTauriRuntime,
   launchMinecraft,
   loadConfig,
+  migrateLegacyInstances,
   minimizeLauncherWindow,
   onDownloadProgress,
   onGameLog,
@@ -37,6 +38,7 @@ import {
   searchModrinthMods,
   setActiveAccount,
   startMicrosoftOauth,
+  syncProfileMods,
   toggleMaximizeLauncherWindow,
   toggleMod as toggleModApi,
   type Account as BackendAccount,
@@ -51,6 +53,7 @@ import {
   type ModrinthVersionInfo,
 } from "./api/tauri";
 import { AccentLogo } from "./components/AccentLogo";
+import { ModMarkdown } from "./components/ModMarkdown";
 import { PlayerAvatar } from "./components/PlayerAvatar";
 
 const glyphs = {
@@ -121,6 +124,18 @@ const fallbackReleases = ["1.21.4", "1.21.3", "1.21.1", "1.20.6", "1.20.4", "1.2
 const STORAGE_THEME_KEY = "lvlauncher.theme";
 const STORAGE_ACCENT_KEY = "lvlauncher.accent";
 const STORAGE_SNOW_KEY = "lvlauncher.snowfall";
+const STORAGE_MC_VERSIONS_KEY = "lvlauncher.mc_versions_cache";
+
+function readCachedMcVersions(): MinecraftVersion[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_MC_VERSIONS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 function readInitialTheme(): "dark" | "light" {
   try {
@@ -211,7 +226,7 @@ function createDefaultInstance(mcVersion = "1.21.4", loader: Loader = "Fabric"):
   };
 }
 
-function Picker({ label, value, options, onChange, face, plain = false, alignEnd = false, compact = false, sortWidth = false }: { label: string; value: string; options: { value: string; label: string }[]; onChange: (v: string) => void; face?: ReactNode; plain?: boolean; alignEnd?: boolean; compact?: boolean; sortWidth?: boolean }) {
+function Picker({ label, value, options, onChange, face, plain = false, alignEnd = false, compact = false, sortWidth = false }: { label: string; value: string; options: { value: string; label: string; sublabel?: string }[]; onChange: (v: string) => void; face?: ReactNode; plain?: boolean; alignEnd?: boolean; compact?: boolean; sortWidth?: boolean }) {
   const [open, setOpen] = useState(false);
   const base = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -225,7 +240,7 @@ function Picker({ label, value, options, onChange, face, plain = false, alignEnd
     if (event.key === "Escape" && open) { event.stopPropagation(); setOpen(false); trigger.current?.focus(); }
   }}>
     <button ref={trigger} type="button" aria-expanded={open} aria-label={`${label}: ${options.find(o => o.value === value)?.label ?? value}`} className={`${compact && (!face || alignEnd) ? compactControl : control} w-full justify-between text-left ${face && !alignEnd ? compact ? "h-[52px] px-3" : "h-16 px-3 py-2" : ""}`} onClick={() => setOpen(!open)}>{face ?? <span className="truncate">{plain ? "" : `${label}: `}{options.find(o => o.value === value)?.label ?? value}</span>}<span className="text-muted"><Icon name="down" size={14}/></span></button>
-    {open && <div className={`${surface} absolute ${alignEnd ? "right-0" : "left-0"} top-full z-20 mt-1 max-h-48 min-w-full overflow-x-hidden overflow-y-auto p-1 shadow-[0_8px_24px_#00000060] ${sortWidth ? "w-[195px]" : "w-full"}`} aria-label={label || "Варианты"}>{options.map(option => <button type="button" key={option.value} aria-pressed={value === option.value} onClick={() => { onChange(option.value); setOpen(false); trigger.current?.focus(); }} className={`flex min-h-10 w-full items-center justify-between gap-1.5 whitespace-nowrap rounded-lg px-2 text-left text-sm hover:bg-hover ${value === option.value ? selectedClass : ""}`}><span className="min-w-0 truncate">{option.label}</span>{value === option.value && <Icon name="check" size={13}/>}</button>)}</div>}
+    {open && <div className={`${surface} absolute ${alignEnd ? "right-0" : "left-0"} top-full z-20 mt-1 max-h-56 min-w-full overflow-x-hidden overflow-y-auto p-1 shadow-[0_8px_24px_#00000060] ${sortWidth ? "w-[195px]" : "w-full"}`} aria-label={label || "Варианты"}>{options.map(option => <button type="button" key={option.value} aria-pressed={value === option.value} onClick={() => { onChange(option.value); setOpen(false); trigger.current?.focus(); }} className={`flex min-h-10 w-full items-center justify-between gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-sm hover:bg-hover ${value === option.value ? selectedClass : ""}`}><span className="min-w-0 flex-1"><span className={`block truncate ${option.sublabel ? "font-semibold leading-tight" : ""}`}>{option.label}</span>{option.sublabel && <span className="block truncate font-mono text-[11px] font-normal text-muted">{option.sublabel}</span>}</span>{value === option.value && <Icon name="check" size={13}/>}</button>)}</div>}
   </div>;
 }
 
@@ -537,21 +552,20 @@ function ProjectDetailPage({
           {loading ? (
             <p className="text-muted">Загрузка сведений о проекте…</p>
           ) : tab === "Описание" ? (
-            <div className="whitespace-pre-wrap break-words leading-relaxed text-muted">
-              {detail?.body || project.description}
-            </div>
+            <ModMarkdown content={detail?.body || project.description} />
           ) : tab === "Список изменений" ? (
             versions.length ? (
               <div className="space-y-4">
                 {versions.slice(0, 6).map(v => (
                   <div key={v.id} className="border-b border-edge pb-3 last:border-b-0 last:pb-0">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                       <strong className="font-mono text-ink">{v.version_number}</strong>
                       <span className="text-xs text-muted">{v.date_published.slice(0, 10)}</span>
                     </div>
-                    <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted">
-                      {v.changelog?.trim() || "Описание изменений не указано."}
-                    </p>
+                    <ModMarkdown
+                      content={v.changelog?.trim() || "Описание изменений не указано."}
+                      className="text-xs"
+                    />
                   </div>
                 ))}
               </div>
@@ -647,14 +661,15 @@ export default function App() {
     loader: "Fabric" as Loader,
   });
 
-  // Derived active instance
+  // Derived active instance (profiles/<id> stores only mods; gameDir/minecraft is shared)
   const activeInstance = instances.find(i => i.id === activeInstanceId) ?? instances[0];
   const selectedVersion = activeInstance.mc_version;
   const selectedLoader = (loaders.find(l => l.toLowerCase() === activeInstance.loader.toLowerCase()) ?? "Vanilla") as Loader;
-  const activeInstanceDir = gameDir ? joinPath(gameDir, "instances", activeInstance.id) : "";
+  const activeInstanceDir = gameDir ? joinPath(gameDir, "profiles", activeInstance.id) : "";
+  const minecraftGameDir = gameDir ? joinPath(gameDir, "minecraft") : "";
 
   // Versions & loaders from backend
-  const [mcVersions, setMcVersions] = useState<MinecraftVersion[]>([]);
+  const [mcVersions, setMcVersions] = useState<MinecraftVersion[]>(readCachedMcVersions);
   const [installedVersions, setInstalledVersions] = useState<string[]>([]);
   const [loaderVersion, setLoaderVersion] = useState("");
   const [loaderVersions, setLoaderVersions] = useState<string[]>([]);
@@ -695,6 +710,7 @@ export default function App() {
   const [category, setCategory] = useState<ContentCategory>("mod");
   const [catalogResults, setCatalogResults] = useState<ModrinthProject[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [catalogSearch, setCatalogSearch] = useState("");
   const [sort, setSort] = useState<(typeof sortOptions)[number]>(sortOptions[0]);
   const [activeProject, setActiveProject] = useState<ModrinthProject | null>(null);
@@ -800,16 +816,12 @@ export default function App() {
         }
 
         try {
-          const [cfg, javas, defaultDir] = await Promise.all([
+          const [cfg, defaultDir] = await Promise.all([
             loadConfig(),
-            findJavaInstallations().catch(() => [] as JavaInfo[]),
             getDefaultGameDir(),
           ]);
 
-          setJavaList(javas);
           const resolvedDir = cfg.game_dir?.trim() || defaultDir;
-          const bestJava = pickBestJava(javas);
-          const resolvedJava = cfg.java_path?.trim() || bestJava?.path || "";
           const resolvedLoader = (loaders.find(l => l.toLowerCase() === cfg.selected_loader.toLowerCase()) ?? "Fabric") as Loader;
           const resolvedVersion = cfg.selected_version?.trim() || "1.21.4";
 
@@ -821,7 +833,7 @@ export default function App() {
             : loadedInstances[0].id;
 
           setGameDir(resolvedDir);
-          setJavaPath(resolvedJava);
+          if (cfg.java_path?.trim()) setJavaPath(cfg.java_path.trim());
           setRam(cfg.ram_mb > 0 ? cfg.ram_mb : 4096);
           setInstances(loadedInstances);
           setActiveInstanceId(loadedActiveId);
@@ -839,60 +851,86 @@ export default function App() {
             setSnow(cfg.snowfall);
           }
 
+          // Mark UI hydrated immediately from local config — don't block on network/Java scan
+          setHydrated(true);
+          setStarting(false);
+
+          // Background tasks after UI is already interactive
+          void (async () => {
+            try {
+              await migrateLegacyInstances(resolvedDir);
+              await syncProfileMods(resolvedDir, loadedActiveId);
+            } catch (e) {
+              writeLog("WARN", `Ошибка миграции/синхронизации профилей: ${String(e)}`);
+            }
+          })();
+
           getInstalledVersions(resolvedDir).then(setInstalledVersions).catch(() => {});
 
-          if (
-            resolvedDir !== cfg.game_dir ||
-            resolvedJava !== cfg.java_path ||
-            !cfg.instances?.length ||
-            !cfg.theme ||
-            !cfg.accent_color ||
-            typeof cfg.snowfall !== "boolean"
-          ) {
-            await saveConfig({
-              ...cfg,
-              game_dir: resolvedDir,
-              java_path: resolvedJava,
-              selected_version: resolvedVersion,
-              selected_loader: resolvedLoader.toLowerCase(),
-              instances: loadedInstances,
-              active_instance_id: loadedActiveId,
-              theme: cfg.theme === "light" || cfg.theme === "dark" ? cfg.theme : readInitialTheme(),
-              accent_color: cfg.accent_color && /^#[0-9a-f]{6}$/i.test(cfg.accent_color) ? cfg.accent_color.toUpperCase() : readInitialAccent(),
-              snowfall: typeof cfg.snowfall === "boolean" ? cfg.snowfall : readInitialSnow(),
+          getVersion().then(setAppVersion).catch(() => {});
+
+          findJavaInstallations()
+            .then(async javas => {
+              setJavaList(javas);
+              const bestJava = pickBestJava(javas);
+              const resolvedJava = cfg.java_path?.trim() || bestJava?.path || "";
+              if (!cfg.java_path?.trim() && resolvedJava) {
+                setJavaPath(resolvedJava);
+              }
+              writeLog("INFO", `Найдено установок Java: ${javas.length}.`);
+              if (
+                resolvedDir !== cfg.game_dir ||
+                resolvedJava !== cfg.java_path ||
+                !cfg.instances?.length ||
+                !cfg.theme ||
+                !cfg.accent_color ||
+                typeof cfg.snowfall !== "boolean"
+              ) {
+                await saveConfig({
+                  ...cfg,
+                  game_dir: resolvedDir,
+                  java_path: resolvedJava,
+                  selected_version: resolvedVersion,
+                  selected_loader: resolvedLoader.toLowerCase(),
+                  instances: loadedInstances,
+                  active_instance_id: loadedActiveId,
+                  theme: cfg.theme === "light" || cfg.theme === "dark" ? cfg.theme : readInitialTheme(),
+                  accent_color: cfg.accent_color && /^#[0-9a-f]{6}$/i.test(cfg.accent_color) ? cfg.accent_color.toUpperCase() : readInitialAccent(),
+                  snowfall: typeof cfg.snowfall === "boolean" ? cfg.snowfall : readInitialSnow(),
+                });
+              }
+            })
+            .catch(() => {});
+
+          getMinecraftVersions()
+            .then(versions => {
+              setMcVersions(versions);
+              try {
+                localStorage.setItem(STORAGE_MC_VERSIONS_KEY, JSON.stringify(versions));
+              } catch {
+                // ignore storage quota errors
+              }
+              writeLog("INFO", `Загружено версий Minecraft: ${versions.length}.`);
+            })
+            .catch(e => {
+              writeLog("WARN", `Не удалось загрузить список версий Minecraft: ${String(e)}`);
             });
-          }
-
-          writeLog("INFO", `Найдено установок Java: ${javas.length}.`);
-
-          try {
-            const ver = await getVersion();
-            setAppVersion(ver);
-          } catch {
-            // keep default
-          }
 
           // Refresh Microsoft tokens in background so relaunches stay signed in
           const msAccounts = cfg.accounts.filter(a => a.account_type === "microsoft" && a.refresh_token);
           for (const acc of msAccounts) {
-            try {
-              const refreshed = await refreshMicrosoftAccount(acc.uuid);
-              setAccounts(prev => prev.map(a => (a.uuid === refreshed.uuid ? refreshed : a)));
-              writeLog("INFO", `Токен Microsoft обновлён: ${refreshed.username}`);
-            } catch (e) {
-              writeLog("WARN", `Не удалось обновить токен ${acc.username}: ${String(e)}`);
-            }
+            void refreshMicrosoftAccount(acc.uuid)
+              .then(refreshed => {
+                setAccounts(prev => prev.map(a => (a.uuid === refreshed.uuid ? refreshed : a)));
+                writeLog("INFO", `Токен Microsoft обновлён: ${refreshed.username}`);
+              })
+              .catch(e => {
+                writeLog("WARN", `Не удалось обновить токен ${acc.username}: ${String(e)}`);
+              });
           }
+          return;
         } catch (e) {
           writeLog("ERROR", `Ошибка инициализации: ${String(e)}`);
-        }
-
-        try {
-          const versions = await getMinecraftVersions();
-          setMcVersions(versions);
-          writeLog("INFO", `Загружено версий Minecraft: ${versions.length}.`);
-        } catch (e) {
-          writeLog("WARN", `Не удалось загрузить список версий Minecraft: ${String(e)}`);
         }
       } else {
         setGameDir("C:\\Users\\Player\\AppData\\Roaming\\.lvlauncher");
@@ -1068,6 +1106,7 @@ export default function App() {
           }
         }
         if (added > 0) {
+          await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
           setNotice(`Добавлено модов в «${activeInstance.name}»: ${added}.`);
           await refreshInstalledMods();
         }
@@ -1084,12 +1123,21 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [activeInstanceDir, activeInstance.name, refreshInstalledMods, writeLog]);
+  }, [gameDir, activeInstanceDir, activeInstance.id, activeInstance.name, refreshInstalledMods, writeLog]);
+
+  // Sync profile mods whenever active instance changes
+  useEffect(() => {
+    if (!hydrated || !isTauriRuntime() || !gameDir || !activeInstance.id) return;
+    void syncProfileMods(gameDir, activeInstance.id).catch(e => {
+      writeLog("WARN", `Ошибка синхронизации модов профиля: ${String(e)}`);
+    });
+  }, [hydrated, gameDir, activeInstance.id, writeLog]);
 
   // Modrinth search (debounced)
   const runModrinthSearch = useCallback(async () => {
     if (!isTauriRuntime()) return;
     setCatalogLoading(true);
+    setCatalogError(null);
     try {
       const hits = await searchModrinthMods({
         query: catalogSearch.trim(),
@@ -1102,7 +1150,9 @@ export default function App() {
       });
       setCatalogResults(hits);
     } catch (e) {
-      writeLog("ERROR", `Ошибка поиска Modrinth: ${String(e)}`);
+      const msg = String(e);
+      setCatalogError(msg);
+      writeLog("ERROR", `Ошибка поиска Modrinth: ${msg}`);
     } finally {
       setCatalogLoading(false);
     }
@@ -1173,7 +1223,7 @@ export default function App() {
 
   async function handleOpenGameFolder() {
     if (!isTauriRuntime()) return;
-    try { await openGameFolder(gameDir); } catch (e) { setNotice(`Не удалось открыть папку: ${String(e)}`); }
+    try { await openGameFolder(minecraftGameDir || gameDir); } catch (e) { setNotice(`Не удалось открыть папку: ${String(e)}`); }
   }
 
   async function handleOpenInstanceFolder() {
@@ -1291,10 +1341,11 @@ export default function App() {
       return;
     }
 
+    // Instant visual feedback before any async work
     setAccountOpen(false);
     setVersionOpen(false);
     setIsLaunching(true);
-    setDownloadProgress({ stage: "prepare", file: selectedVersion, current: 0, total: 1, percent: 0 });
+    setDownloadProgress({ stage: "Подготовка файлов...", file: versionName, current: 1, total: 1, percent: 100 });
     writeLog("INFO", `Подготовка к запуску ${versionName} (${ram} МБ ОЗУ)...`);
 
     try {
@@ -1319,12 +1370,15 @@ export default function App() {
 
       getInstalledVersions(gameDir).then(setInstalledVersions).catch(() => {});
 
+      setDownloadProgress({ stage: "Запуск Minecraft...", file: targetVersionId, current: 1, total: 1, percent: 100 });
       writeLog("INFO", `Запуск Minecraft (${targetVersionId}) от имени ${activeAccount.username}...`);
+      const spawnStartedAt = Date.now();
       await launchMinecraft({
         javaPath,
         versionId: targetVersionId,
         gameDir,
         instanceDir: activeInstanceDir || null,
+        instanceId: activeInstance.id,
         username: activeAccount.username,
         uuid: activeAccount.uuid,
         accessToken: activeAccount.access_token,
@@ -1332,6 +1386,11 @@ export default function App() {
       });
 
       setNotice(`Minecraft ${targetVersionId} запущен.`);
+      // Keep "Запуск Minecraft..." visible for at least 1.5s after JVM spawn
+      const elapsed = Date.now() - spawnStartedAt;
+      if (elapsed < 1500) {
+        await new Promise(resolve => window.setTimeout(resolve, 1500 - elapsed));
+      }
       if (closeOnLaunch) {
         await minimizeLauncherWindow();
       }
@@ -1371,6 +1430,7 @@ export default function App() {
 
     try {
       await toggleModApi(activeInstanceDir, prevFileName);
+      await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
     } catch (e) {
       setInstalledMods(list =>
         list.map(m =>
@@ -1412,6 +1472,7 @@ export default function App() {
     }
     setSelectedMods([]);
     setModal(null);
+    await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
     setNotice(`Удалено модов: ${targets.length}.`);
     await refreshInstalledMods();
   }
@@ -1420,6 +1481,7 @@ export default function App() {
     if (!pendingDelete || !isTauriRuntime()) return;
     try {
       await deleteMod(activeInstanceDir, pendingDelete.file_name);
+      await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
       setInstalledMods(list => list.filter(m => m.file_name !== pendingDelete.file_name));
       setSelectedMods(list => list.filter(f => f !== pendingDelete.file_name));
       setNotice(`Мод «${pendingDelete.name}» удалён.`);
@@ -1445,6 +1507,7 @@ export default function App() {
         }
       }
       if (added > 0) {
+        await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
         setNotice(`Добавлено модов: ${added}.`);
         await refreshInstalledMods();
       }
@@ -1480,7 +1543,7 @@ export default function App() {
     setModal(null);
     setInstallPicker(null);
     try {
-      const targetRoot = category === "mod" ? activeInstanceDir : gameDir;
+      const targetRoot = category === "mod" ? activeInstanceDir : minecraftGameDir;
       const files = await installModrinthMod({
         projectId: project.project_id,
         mcVersion: opts?.mcVersion ?? selectedVersion,
@@ -1491,7 +1554,10 @@ export default function App() {
       });
       setNotice(`Установлено: ${files.join(", ")}`);
       writeLog("INFO", `Modrinth (${category}): установлено ${files.join(", ")}`);
-      if (category === "mod") await refreshInstalledMods();
+      if (category === "mod") {
+        await syncProfileMods(gameDir, activeInstance.id).catch(() => {});
+        await refreshInstalledMods();
+      }
     } catch (e) {
       const msg = String(e);
       writeLog("ERROR", `Ошибка установки ${project.title}: ${msg}`);
@@ -1618,11 +1684,23 @@ export default function App() {
 
   const visibleSelectedCount = filteredInstalledMods.filter(m => selectedMods.includes(m.file_name)).length;
   const allVisibleSelected = filteredInstalledMods.length > 0 && visibleSelectedCount === filteredInstalledMods.length;
-  const instanceOptions = instances.map(i => ({ value: i.id, label: i.name }));
+  const instanceOptions = instances.map(i => {
+    const loaderLabel = loaders.find(l => l.toLowerCase() === i.loader.toLowerCase()) ?? i.loader;
+    return {
+      value: i.id,
+      label: i.name,
+      sublabel: `${loaderLabel} • ${i.mc_version}`,
+    };
+  });
 
   const sidebarLabel = collapsed ? "Развернуть боковую панель" : "Свернуть боковую панель";
   const pct = Math.min(100, Math.max(0, Math.round(downloadProgress?.percent ?? 0)));
-  const launchLabel = downloadProgress ? `${downloadProgress.stage}: ${pct}%` : "Запуск…";
+  const isIndeterminateLaunch = isLaunching && (!downloadProgress || downloadProgress.stage.endsWith("...") || downloadProgress.stage === "prepare");
+  const launchLabel = isIndeterminateLaunch
+    ? (downloadProgress?.stage || "Запуск...")
+    : downloadProgress
+      ? `${downloadProgress.stage}: ${pct}%`
+      : "Запуск...";
 
   return <main data-theme={theme} style={accentTokens(accent, theme === "light")} className="flex h-screen w-screen overflow-hidden bg-canvas text-ink [&_button]:max-w-full [&_button]:whitespace-nowrap [&_h1]:font-medium [&_h2]:font-medium [&_h3]:font-medium">
     <div className="relative flex h-full w-full overflow-hidden bg-frame">
@@ -1824,11 +1902,17 @@ export default function App() {
                 <button onClick={() => void handleDownloadOnly()} className={`${primary} h-[46px] w-full gap-2 tracking-[0.07em]`}><Icon name="download" size={18}/>ЗАГРУЗИТЬ</button>
               )
             ) : (
-              <div className="relative flex h-[46px] w-full min-w-0 items-center justify-between overflow-hidden rounded-[10px] border border-edge bg-carbon px-3">
-                <div className="absolute inset-y-0 left-0 border-b-2 border-accent bg-accent/25 transition-[width] duration-150" style={{ width: `${pct}%` }} role="progressbar" aria-valuenow={pct}/>
-                <div className="relative min-w-0 font-mono">
-                  <div className="truncate text-xs font-semibold">{launchLabel}</div>
-                  <div className="truncate text-xs text-muted">{downloadProgress?.file ?? ""}</div>
+              <div className="relative flex h-[46px] w-full min-w-0 items-center gap-2 overflow-hidden rounded-[10px] border border-accent/50 bg-carbon px-3">
+                <div
+                  className={`absolute inset-y-0 left-0 border-b-2 border-accent bg-accent/25 transition-[width] duration-150 ${isIndeterminateLaunch ? "animate-pulse" : ""}`}
+                  style={{ width: isIndeterminateLaunch ? "100%" : `${pct}%` }}
+                  role="progressbar"
+                  aria-valuenow={isIndeterminateLaunch ? undefined : pct}
+                />
+                <span className="relative size-4 shrink-0 animate-spin rounded-full border-2 border-accent/30 border-t-accent" aria-hidden="true"/>
+                <div className="relative min-w-0 flex-1 font-mono">
+                  <div className="truncate text-xs font-semibold text-ink">{launchLabel}</div>
+                  <div className="truncate text-[11px] text-muted">{downloadProgress?.file ?? ""}</div>
                 </div>
               </div>
             )}
@@ -1933,7 +2017,18 @@ export default function App() {
             </div>
             <div className="min-h-[125px] flex-1 space-y-1 overflow-x-hidden overflow-y-auto overscroll-contain">
               {catalogLoading && <p className="p-3 text-sm text-muted">Поиск в Modrinth…</p>}
-              {!catalogLoading && catalogResults.length === 0 && <div className={`${surface} p-4 text-sm text-muted`}>Ничего не найдено в Modrinth.</div>}
+              {!catalogLoading && catalogError && (
+                <div className={`${surface} flex flex-col items-start gap-2.5 p-4 text-sm`}>
+                  <p className="font-medium text-[#f87171]">Не удалось подключиться к Modrinth</p>
+                  <p className="break-words text-xs text-muted">
+                    Проверьте подключение к интернету или переключите VPN и попробуйте снова. ({catalogError})
+                  </p>
+                  <button type="button" className={`${control} border-accent/50 text-warm`} onClick={() => void runModrinthSearch()}>
+                    Повторить
+                  </button>
+                </div>
+              )}
+              {!catalogLoading && !catalogError && catalogResults.length === 0 && <div className={`${surface} p-4 text-sm text-muted`}>Ничего не найдено в Modrinth.</div>}
               {catalogResults.map(proj => {
                 const busy = !!installingIds[proj.project_id];
                 return <div key={proj.project_id} className="flex min-h-[58px] min-w-0 items-center gap-3 rounded-[9px] border border-edge bg-panel px-3 py-2">

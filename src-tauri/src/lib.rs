@@ -4,6 +4,7 @@
 mod auth;
 mod config;
 mod downloader;
+mod http;
 mod java;
 mod launcher;
 mod modrinth;
@@ -31,19 +32,16 @@ pub struct LoaderInfo {
 
 #[tauri::command]
 async fn get_minecraft_versions() -> Result<Vec<MinecraftVersion>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("LVLauncher/1.0")
-        .build()
-        .map_err(|e| format!("Ошибка создания HTTP-клиента: {}", e))?;
-
-    let response = client
-        .get("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка при запросе к Mojang API: {}", e))?
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| format!("Ошибка при разборе ответа Mojang API: {}", e))?;
+    let response = http::send_with_fallback(|c| async move {
+        c.get("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
+            .send()
+            .await
+    })
+    .await
+    .map_err(|e| format!("Ошибка при запросе к Mojang API: {}", e))?
+    .json::<serde_json::Value>()
+    .await
+    .map_err(|e| format!("Ошибка при разборе ответа Mojang API: {}", e))?;
 
     let versions = response["versions"]
         .as_array()
@@ -68,11 +66,6 @@ async fn get_loader_versions(
     loader: String,
     mc_version: String,
 ) -> Result<Vec<LoaderInfo>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("LVLauncher/1.0")
-        .build()
-        .map_err(|e| format!("Ошибка создания HTTP-клиента: {}", e))?;
-
     let loader_norm = loader.trim().to_lowercase();
     let mc = mc_version.trim();
 
@@ -83,14 +76,15 @@ async fn get_loader_versions(
             } else {
                 format!("https://meta.fabricmc.net/v2/versions/loader/{}", mc)
             };
-            let response = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| format!("Ошибка при запросе к Fabric API: {}", e))?
-                .json::<serde_json::Value>()
-                .await
-                .map_err(|e| format!("Ошибка при разборе ответа Fabric API: {}", e))?;
+            let response = http::send_with_fallback(|c| {
+                let u = url.clone();
+                async move { c.get(&u).send().await }
+            })
+            .await
+            .map_err(|e| format!("Ошибка при запросе к Fabric API: {}", e))?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("Ошибка при разборе ответа Fabric API: {}", e))?;
 
             response
                 .as_array()
@@ -120,14 +114,15 @@ async fn get_loader_versions(
             } else {
                 format!("https://meta.quiltmc.org/v2/versions/loader/{}", mc)
             };
-            let response = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| format!("Ошибка при запросе к Quilt API: {}", e))?
-                .json::<serde_json::Value>()
-                .await
-                .map_err(|e| format!("Ошибка при разборе ответа Quilt API: {}", e))?;
+            let response = http::send_with_fallback(|c| {
+                let u = url.clone();
+                async move { c.get(&u).send().await }
+            })
+            .await
+            .map_err(|e| format!("Ошибка при запросе к Quilt API: {}", e))?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("Ошибка при разборе ответа Quilt API: {}", e))?;
 
             response
                 .as_array()
@@ -152,14 +147,16 @@ async fn get_loader_versions(
                 .collect()
         }
         "forge" => {
-            let response = client
-                .get("https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json")
-                .send()
-                .await
-                .map_err(|e| format!("Ошибка при запросе к Forge API: {}", e))?
-                .json::<serde_json::Value>()
-                .await
-                .map_err(|e| format!("Ошибка при разборе ответа Forge API: {}", e))?;
+            let response = http::send_with_fallback(|c| async move {
+                c.get("https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json")
+                    .send()
+                    .await
+            })
+            .await
+            .map_err(|e| format!("Ошибка при запросе к Forge API: {}", e))?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("Ошибка при разборе ответа Forge API: {}", e))?;
 
             let promos = response
                 .get("promos")
@@ -184,14 +181,16 @@ async fn get_loader_versions(
             out
         }
         "neoforge" => {
-            let response = client
-                .get("https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge")
-                .send()
-                .await
-                .map_err(|e| format!("Ошибка при запросе к NeoForge API: {}", e))?
-                .json::<serde_json::Value>()
-                .await
-                .map_err(|e| format!("Ошибка при разборе ответа NeoForge API: {}", e))?;
+            let response = http::send_with_fallback(|c| async move {
+                c.get("https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge")
+                    .send()
+                    .await
+            })
+            .await
+            .map_err(|e| format!("Ошибка при запросе к NeoForge API: {}", e))?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("Ошибка при разборе ответа NeoForge API: {}", e))?;
 
             let versions = response
                 .get("versions")
@@ -232,14 +231,14 @@ async fn get_loader_versions(
             filtered
         }
         "optifine" => {
-            let html = client
-                .get("https://optifine.net/downloads")
-                .send()
-                .await
-                .map_err(|e| format!("Ошибка при запросе к OptiFine: {}", e))?
-                .text()
-                .await
-                .map_err(|e| format!("Ошибка при чтении страницы OptiFine: {}", e))?;
+            let html = http::send_with_fallback(|c| async move {
+                c.get("https://optifine.net/downloads").send().await
+            })
+            .await
+            .map_err(|e| format!("Ошибка при запросе к OptiFine: {}", e))?
+            .text()
+            .await
+            .map_err(|e| format!("Ошибка при чтении страницы OptiFine: {}", e))?;
 
             let escaped_mc = regex::escape(mc);
             let pattern = format!(r"OptiFine_{}_HD_U_([A-Za-z0-9_]+)\.jar", escaped_mc);
@@ -344,6 +343,25 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .setup(|app| {
+            // Run legacy instance migration asynchronously after the window is created
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(cfg) = config::load_config_inner(&handle) {
+                    let base = cfg.game_dir.trim().to_string();
+                    if !base.is_empty() {
+                        let base_path = std::path::PathBuf::from(&base);
+                        let _ = mods_manager::migrate_legacy_instances_inner(&base_path);
+                        if let Some(active_id) = cfg.active_instance_id.as_deref() {
+                            if !active_id.trim().is_empty() {
+                                let _ = mods_manager::sync_profile_mods_inner(&base_path, active_id);
+                            }
+                        }
+                    }
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_minecraft_versions,
             get_loader_versions,
@@ -360,6 +378,8 @@ pub fn run() {
             mods_manager::toggle_mod,
             mods_manager::delete_mod,
             mods_manager::install_local_mod,
+            mods_manager::sync_profile_mods,
+            mods_manager::migrate_legacy_instances,
             modrinth::search_modrinth_mods,
             modrinth::get_modrinth_project,
             modrinth::get_modrinth_versions,

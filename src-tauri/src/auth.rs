@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
@@ -71,11 +70,7 @@ struct McProfileResponse {
 }
 
 fn build_client() -> Result<Client, String> {
-    Client::builder()
-        .user_agent("LVLauncher/1.0")
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("Ошибка создания HTTP-клиента: {}", e))
+    crate::http::build_client(false)
 }
 
 fn generate_offline_uuid(username: &str) -> String {
@@ -188,26 +183,34 @@ fn validate_external_url(url: &Url) -> Result<(), String> {
 }
 
 async fn exchange_authorization_code(
-    client: &Client,
+    _client: &Client,
     client_id: &str,
     code: &str,
 ) -> Result<(String, Option<String>), String> {
-    let token_resp: MsTokenResponse = client
-        .post(MS_TOKEN_URL)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", client_id),
-            ("code", code),
-            ("redirect_uri", MS_REDIRECT_URI),
-            ("scope", MS_SCOPE),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка обмена кода Microsoft: {}", e))?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора ответа токена Microsoft: {}", e))?;
+    let cid = client_id.to_string();
+    let code_owned = code.to_string();
+    let token_resp: MsTokenResponse = crate::http::send_with_fallback(|c| {
+        let cid = cid.clone();
+        let code_owned = code_owned.clone();
+        async move {
+            c.post(MS_TOKEN_URL)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .form(&[
+                    ("grant_type", "authorization_code"),
+                    ("client_id", cid.as_str()),
+                    ("code", code_owned.as_str()),
+                    ("redirect_uri", MS_REDIRECT_URI),
+                    ("scope", MS_SCOPE),
+                ])
+                .send()
+                .await
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка обмена кода Microsoft: {}", e))?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора ответа токена Microsoft: {}", e))?;
 
     if let Some(access) = token_resp.access_token {
         return Ok((access, token_resp.refresh_token));
@@ -219,26 +222,34 @@ async fn exchange_authorization_code(
 }
 
 async fn refresh_ms_token(
-    client: &Client,
+    _client: &Client,
     client_id: &str,
     refresh_token: &str,
 ) -> Result<(String, Option<String>), String> {
-    let token_resp: MsTokenResponse = client
-        .post(MS_TOKEN_URL)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", client_id),
-            ("refresh_token", refresh_token),
-            ("redirect_uri", MS_REDIRECT_URI),
-            ("scope", MS_SCOPE),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка обновления токена Microsoft: {}", e))?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора refresh-токена Microsoft: {}", e))?;
+    let cid = client_id.to_string();
+    let rt = refresh_token.to_string();
+    let token_resp: MsTokenResponse = crate::http::send_with_fallback(|c| {
+        let cid = cid.clone();
+        let rt = rt.clone();
+        async move {
+            c.post(MS_TOKEN_URL)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .form(&[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", cid.as_str()),
+                    ("refresh_token", rt.as_str()),
+                    ("redirect_uri", MS_REDIRECT_URI),
+                    ("scope", MS_SCOPE),
+                ])
+                .send()
+                .await
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка обновления токена Microsoft: {}", e))?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора refresh-токена Microsoft: {}", e))?;
 
     if let Some(access) = token_resp.access_token {
         // Prefer newly issued refresh token; fall back to the previous one.
@@ -257,7 +268,7 @@ async fn refresh_ms_token(
 }
 
 async fn minecraft_login_chain(
-    client: &Client,
+    _client: &Client,
     ms_access_token: &str,
     ms_refresh_token: Option<String>,
 ) -> Result<Account, String> {
@@ -271,17 +282,17 @@ async fn minecraft_login_chain(
         "RelyingParty": "http://auth.xboxlive.com",
         "TokenType": "JWT"
     });
-    let xbl_resp: XboxAuthResponse = client
-        .post(XBL_AUTH_URL)
-        .json(&xbl_body)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка авторизации Xbox Live: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("Xbox Live вернул ошибку: {}", e))?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора ответа Xbox Live: {}", e))?;
+    let xbl_resp: XboxAuthResponse = crate::http::send_with_fallback(|c| {
+        let body = xbl_body.clone();
+        async move { c.post(XBL_AUTH_URL).json(&body).send().await }
+    })
+    .await
+    .map_err(|e| format!("Ошибка авторизации Xbox Live: {}", e))?
+    .error_for_status()
+    .map_err(|e| format!("Xbox Live вернул ошибку: {}", e))?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора ответа Xbox Live: {}", e))?;
 
     let uhs = xbl_resp
         .display_claims
@@ -300,51 +311,52 @@ async fn minecraft_login_chain(
         "RelyingParty": "rp://api.minecraftservices.com/",
         "TokenType": "JWT"
     });
-    let xsts_resp: XboxAuthResponse = client
-        .post(XSTS_AUTH_URL)
-        .json(&xsts_body)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка авторизации XSTS: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("XSTS вернул ошибку: {}", e))?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора ответа XSTS: {}", e))?;
+    let xsts_resp: XboxAuthResponse = crate::http::send_with_fallback(|c| {
+        let body = xsts_body.clone();
+        async move { c.post(XSTS_AUTH_URL).json(&body).send().await }
+    })
+    .await
+    .map_err(|e| format!("Ошибка авторизации XSTS: {}", e))?
+    .error_for_status()
+    .map_err(|e| format!("XSTS вернул ошибку: {}", e))?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора ответа XSTS: {}", e))?;
 
     // Minecraft Services login
     let mc_login_body = json!({
         "identityToken": format!("XBL3.0 x={};{}", uhs, xsts_resp.token)
     });
-    let mc_login: McLoginResponse = client
-        .post(MC_LOGIN_URL)
-        .json(&mc_login_body)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка входа в Minecraft Services: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("Minecraft Services вернул ошибку: {}", e))?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора ответа Minecraft Services: {}", e))?;
+    let mc_login: McLoginResponse = crate::http::send_with_fallback(|c| {
+        let body = mc_login_body.clone();
+        async move { c.post(MC_LOGIN_URL).json(&body).send().await }
+    })
+    .await
+    .map_err(|e| format!("Ошибка входа в Minecraft Services: {}", e))?
+    .error_for_status()
+    .map_err(|e| format!("Minecraft Services вернул ошибку: {}", e))?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора ответа Minecraft Services: {}", e))?;
 
     // Fetch Minecraft profile
-    let profile: McProfileResponse = client
-        .get(MC_PROFILE_URL)
-        .bearer_auth(&mc_login.access_token)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка получения профиля Minecraft: {}", e))?
-        .error_for_status()
-        .map_err(|e| {
-            format!(
-                "Профиль Minecraft недоступен (возможно, игра не куплена): {}",
-                e
-            )
-        })?
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора профиля Minecraft: {}", e))?;
+    let mc_token = mc_login.access_token.clone();
+    let profile: McProfileResponse = crate::http::send_with_fallback(|c| {
+        let tok = mc_token.clone();
+        async move { c.get(MC_PROFILE_URL).bearer_auth(&tok).send().await }
+    })
+    .await
+    .map_err(|e| format!("Ошибка получения профиля Minecraft: {}", e))?
+    .error_for_status()
+    .map_err(|e| {
+        format!(
+            "Профиль Minecraft недоступен (возможно, игра не куплена): {}",
+            e
+        )
+    })?
+    .json()
+    .await
+    .map_err(|e| format!("Ошибка разбора профиля Minecraft: {}", e))?;
 
     Ok(Account {
         username: profile.name,

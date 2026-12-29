@@ -186,6 +186,7 @@ export async function launchMinecraft(params: {
   versionId: string;
   gameDir: string;
   instanceDir?: string | null;
+  instanceId?: string | null;
   username: string;
   uuid: string;
   accessToken: string;
@@ -194,6 +195,7 @@ export async function launchMinecraft(params: {
   return invoke<void>("launch_minecraft", {
     ...params,
     instanceDir: params.instanceDir?.trim() ? params.instanceDir.trim() : null,
+    instanceId: params.instanceId?.trim() ? params.instanceId.trim() : null,
   });
 }
 
@@ -229,6 +231,19 @@ export async function installLocalMod(
   sourcePath: string
 ): Promise<string> {
   return invoke<string>("install_local_mod", { gameDir, sourcePath });
+}
+
+export async function syncProfileMods(
+  baseDir: string,
+  instanceId: string
+): Promise<void> {
+  return invoke<void>("sync_profile_mods", { baseDir, instanceId });
+}
+
+export async function migrateLegacyInstances(
+  baseDir: string
+): Promise<void> {
+  return invoke<void>("migrate_legacy_instances", { baseDir });
 }
 
 // Modrinth API
