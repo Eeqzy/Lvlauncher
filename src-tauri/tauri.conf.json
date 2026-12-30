@@ -1,6 +1,6 @@
 {
     "productName":  "LVLauncher",
-    "version": "0.2.2",
+    "version": "0.2.6",
     "identifier":  "com.lvlauncher.desktop",
     "build":  {
                   "frontendDist":  "../dist",
