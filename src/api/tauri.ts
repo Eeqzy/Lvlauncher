@@ -72,6 +72,12 @@ export interface ModrinthProjectDetail {
   project_type: string;
 }
 
+export interface ModrinthVersionFileInfo {
+  filename: string;
+  primary: boolean;
+  size: number;
+}
+
 export interface ModrinthVersionInfo {
   id: string;
   name: string;
@@ -80,6 +86,20 @@ export interface ModrinthVersionInfo {
   date_published: string;
   game_versions: string[];
   loaders: string[];
+  files?: ModrinthVersionFileInfo[];
+}
+
+export interface ModpackInstallResult {
+  instance: InstanceProfile;
+  installed_files: string[];
+}
+
+export interface InstalledCatalogState {
+  mods_files: string[];
+  shaderpack_files: string[];
+  resourcepack_files: string[];
+  datapack_files: string[];
+  tracked_projects: Record<string, string[]>;
 }
 
 export interface InstanceProfile {
@@ -291,12 +311,14 @@ export async function getModrinthProject(
 export async function getModrinthVersions(
   projectId: string,
   mcVersion: string,
-  loader: string
+  loader: string,
+  projectType?: string
 ): Promise<ModrinthVersionInfo[]> {
   return invoke<ModrinthVersionInfo[]>("get_modrinth_versions", {
     projectId,
     mcVersion,
     loader,
+    projectType: projectType ?? null,
   });
 }
 
@@ -307,10 +329,42 @@ export async function installModrinthMod(params: {
   gameDir: string;
   projectType?: string;
   versionId?: string | null;
+  instanceId?: string | null;
+  worldName?: string | null;
 }): Promise<string[]> {
   return invoke<string[]>("install_modrinth_mod", {
     ...params,
     versionId: params.versionId ?? null,
+    instanceId: params.instanceId ?? null,
+    worldName: params.worldName ?? null,
+  });
+}
+
+export async function installModrinthModpack(params: {
+  projectId: string;
+  versionId?: string | null;
+  mcVersion: string;
+  gameDir: string;
+}): Promise<ModpackInstallResult> {
+  return invoke<ModpackInstallResult>("install_modrinth_modpack", {
+    projectId: params.projectId,
+    versionId: params.versionId ?? null,
+    mcVersion: params.mcVersion,
+    gameDir: params.gameDir,
+  });
+}
+
+export async function getMinecraftWorlds(gameDir: string): Promise<string[]> {
+  return invoke<string[]>("get_minecraft_worlds", { gameDir });
+}
+
+export async function getInstalledCatalogState(
+  gameDir: string,
+  instanceId: string
+): Promise<InstalledCatalogState> {
+  return invoke<InstalledCatalogState>("get_installed_catalog_state", {
+    gameDir,
+    instanceId,
   });
 }
 

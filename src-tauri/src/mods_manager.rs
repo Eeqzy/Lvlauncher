@@ -1,6 +1,7 @@
 use crate::config::{legacy_app_data_profiles_dir, profiles_dir_for_game};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -213,6 +214,227 @@ pub fn ensure_profile_mods_dir(game_dir: String, instance_id: String) -> Result<
     fs::create_dir_all(&mods_dir)
         .map_err(|e| format!("Не удалось создать папку модов профиля: {}", e))?;
     Ok(mods_dir.to_string_lossy().to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InstalledCatalogState {
+    pub mods_files: Vec<String>,
+    pub shaderpack_files: Vec<String>,
+    pub resourcepack_files: Vec<String>,
+    pub datapack_files: Vec<String>,
+    pub tracked_projects: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct ModrinthTrackedEntry {
+    project_type: String,
+    project_id: String,
+    files: Vec<String>,
+}
+
+const MODRINTH_INDEX_FILENAME: &str = ".lvlauncher_modrinth_index.json";
+
+fn load_tracked_entries(game_path: &Path) -> HashMap<String, ModrinthTrackedEntry> {
+    let path = game_path.join(MODRINTH_INDEX_FILENAME);
+    if !path.is_file() {
+        return HashMap::new();
+    }
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, ModrinthTrackedEntry>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn record_modrinth_installed(
+    game_path: &Path,
+    project_type: &str,
+    project_id: &str,
+    scope_key: &str,
+    installed_rel_paths: &[String],
+) {
+    if installed_rel_paths.is_empty() {
+        return;
+    }
+    let mut entries = load_tracked_entries(game_path);
+    let key = if scope_key.is_empty() {
+        format!("{}:{}", project_type, project_id)
+    } else {
+        format!("{}:{}:{}", project_type, scope_key, project_id)
+    };
+    entries.insert(
+        key,
+        ModrinthTrackedEntry {
+            project_type: project_type.to_string(),
+            project_id: project_id.to_string(),
+            files: installed_rel_paths.to_vec(),
+        },
+    );
+    if let Ok(bytes) = serde_json::to_vec_pretty(&entries) {
+        let _ = fs::write(game_path.join(MODRINTH_INDEX_FILENAME), bytes);
+    }
+}
+
+fn list_dir_entry_names(dir: &Path) -> Vec<String> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if !name.starts_with('.') {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    out
+}
+
+#[tauri::command]
+pub fn get_minecraft_worlds(game_dir: String) -> Result<Vec<String>, String> {
+    let saves_dir = Path::new(&game_dir).join("saves");
+    if !saves_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut worlds_with_level = Vec::new();
+    let mut other_dirs = Vec::new();
+    let entries =
+        fs::read_dir(&saves_dir).map_err(|e| format!("Ошибка чтения папки saves: {}", e))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.join("level.dat").is_file() {
+            worlds_with_level.push(name.to_string());
+        } else {
+            other_dirs.push(name.to_string());
+        }
+    }
+    worlds_with_level.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    other_dirs.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    worlds_with_level.extend(other_dirs);
+    Ok(worlds_with_level)
+}
+
+#[tauri::command]
+pub fn get_installed_catalog_state(
+    game_dir: String,
+    instance_id: String,
+) -> Result<InstalledCatalogState, String> {
+    let game_path = Path::new(&game_dir);
+    let trimmed_instance = instance_id.trim();
+
+    let mods_files =
+        if !trimmed_instance.is_empty() && validate_safe_filename(trimmed_instance).is_ok() {
+            let mods_dir = game_path
+                .join("profiles")
+                .join(trimmed_instance)
+                .join("mods");
+            list_dir_entry_names(&mods_dir)
+                .into_iter()
+                .filter(|n| is_mod_file_name(n))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    let shaderpack_files = list_dir_entry_names(&game_path.join("shaderpacks"));
+    let resourcepack_files = list_dir_entry_names(&game_path.join("resourcepacks"));
+
+    let mut datapack_files = list_dir_entry_names(&game_path.join("datapacks"));
+    let saves_dir = game_path.join("saves");
+    if saves_dir.is_dir() {
+        if let Ok(worlds) = fs::read_dir(&saves_dir) {
+            for world in worlds.flatten() {
+                let dp_dir = world.path().join("datapacks");
+                for f in list_dir_entry_names(&dp_dir) {
+                    if !datapack_files.contains(&f) {
+                        datapack_files.push(f);
+                    }
+                }
+            }
+        }
+    }
+
+    let entries = load_tracked_entries(game_path);
+    let mut tracked_projects: HashMap<String, Vec<String>> = HashMap::new();
+    let mut valid_entries: HashMap<String, ModrinthTrackedEntry> = HashMap::new();
+    let mut dirty = false;
+
+    for (key, entry) in entries {
+        let existing_files: Vec<String> = entry
+            .files
+            .iter()
+            .filter(|rel| {
+                let p = game_path.join(rel);
+                if p.exists() {
+                    return true;
+                }
+                if entry.project_type == "mod" && rel.ends_with(".jar") {
+                    let disabled = game_path.join(format!("{}.disabled", rel));
+                    return disabled.exists();
+                }
+                false
+            })
+            .cloned()
+            .collect();
+
+        if existing_files.is_empty() {
+            dirty = true;
+            continue;
+        }
+        if existing_files.len() != entry.files.len() {
+            dirty = true;
+        }
+
+        let include_in_active = if entry.project_type == "mod" {
+            key.starts_with(&format!("mod:{}:", trimmed_instance))
+        } else {
+            true
+        };
+
+        if include_in_active {
+            let out_key = format!("{}:{}", entry.project_type, entry.project_id);
+            let list = tracked_projects.entry(out_key).or_default();
+            for f in &existing_files {
+                if !list.contains(f) {
+                    list.push(f.clone());
+                }
+            }
+        }
+
+        valid_entries.insert(
+            key,
+            ModrinthTrackedEntry {
+                project_type: entry.project_type,
+                project_id: entry.project_id,
+                files: existing_files,
+            },
+        );
+    }
+
+    if dirty {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&valid_entries) {
+            let _ = fs::write(game_path.join(MODRINTH_INDEX_FILENAME), bytes);
+        }
+    }
+
+    Ok(InstalledCatalogState {
+        mods_files,
+        shaderpack_files,
+        resourcepack_files,
+        datapack_files,
+        tracked_projects,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

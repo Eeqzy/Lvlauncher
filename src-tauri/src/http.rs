@@ -1,15 +1,20 @@
 use reqwest::{Client, Response};
 use std::future::Future;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const USER_AGENT: &str = "LVLauncher/0.2.2";
 const MAX_RETRIES: usize = 2;
 const RETRY_DELAY_MS: u64 = 300;
 
-pub fn build_client(no_proxy: bool) -> Result<Client, String> {
+static CLIENT_DEFAULT: OnceLock<Client> = OnceLock::new();
+static CLIENT_NO_PROXY: OnceLock<Client> = OnceLock::new();
+
+fn create_client(no_proxy: bool) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent(USER_AGENT)
-        .pool_idle_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(8)
         .tcp_keepalive(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30));
@@ -21,6 +26,20 @@ pub fn build_client(no_proxy: bool) -> Result<Client, String> {
     builder
         .build()
         .map_err(|e| format!("Ошибка создания HTTP-клиента: {}", e))
+}
+
+pub fn build_client(no_proxy: bool) -> Result<Client, String> {
+    let cell = if no_proxy {
+        &CLIENT_NO_PROXY
+    } else {
+        &CLIENT_DEFAULT
+    };
+    if let Some(existing) = cell.get() {
+        return Ok(existing.clone());
+    }
+    let created = create_client(no_proxy)?;
+    let _ = cell.set(created.clone());
+    Ok(cell.get().cloned().unwrap_or(created))
 }
 
 pub fn is_retryable_error(err: &reqwest::Error) -> bool {

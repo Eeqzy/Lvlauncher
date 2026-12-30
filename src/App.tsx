@@ -13,16 +13,19 @@ import {
   findJavaInstallations,
   ensureProfileModsDir,
   getDefaultGameDir,
+  getInstalledCatalogState,
   getInstalledMods,
   getInstalledVersions,
   getLoaderVersions,
   getMinecraftVersions,
+  getMinecraftWorlds,
   getModrinthProject,
   getModrinthVersions,
   getProfilesDir,
   installLoader,
   installLocalMod,
   installModrinthMod,
+  installModrinthModpack,
   isTauriRuntime,
   launchMinecraft,
   loadConfig,
@@ -44,6 +47,7 @@ import {
   toggleMod as toggleModApi,
   type Account as BackendAccount,
   type DownloadProgress,
+  type InstalledCatalogState,
   type InstanceProfile,
   type JavaInfo,
   type LauncherConfig,
@@ -126,6 +130,138 @@ const STORAGE_THEME_KEY = "lvlauncher.theme";
 const STORAGE_ACCENT_KEY = "lvlauncher.accent";
 const STORAGE_SNOW_KEY = "lvlauncher.snowfall";
 const STORAGE_MC_VERSIONS_KEY = "lvlauncher.mc_versions_cache";
+const STORAGE_CATALOG_CACHE_KEY = "lvlauncher.catalog_cache_v1";
+const LAUNCH_MIN_HOLD_MS = 3500;
+const CATALOG_CACHE_MAX_ENTRIES = 30;
+const catalogMemoryCache = new Map<string, { items: ModrinthProject[]; ts: number }>();
+
+function makeCatalogCacheKey(type: ContentCategory, query: string, sortIndex: string, offset = 0): string {
+  return `${type}:${query.trim().toLowerCase()}:${sortIndex}:${offset}`;
+}
+
+function hydrateCatalogCacheFromStorage() {
+  if (catalogMemoryCache.size > 0) return;
+  try {
+    const raw = localStorage.getItem(STORAGE_CATALOG_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, { items: ModrinthProject[]; ts: number }>;
+    if (!parsed || typeof parsed !== "object") return;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && Array.isArray(v.items) && typeof v.ts === "number") {
+        catalogMemoryCache.set(k, v);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readCatalogCache(key: string): ModrinthProject[] | null {
+  hydrateCatalogCacheFromStorage();
+  const entry = catalogMemoryCache.get(key);
+  return entry ? entry.items : null;
+}
+
+function writeCatalogCache(key: string, items: ModrinthProject[]) {
+  hydrateCatalogCacheFromStorage();
+  catalogMemoryCache.set(key, { items, ts: Date.now() });
+  if (catalogMemoryCache.size > CATALOG_CACHE_MAX_ENTRIES) {
+    const sorted = [...catalogMemoryCache.entries()].sort((a, b) => a[1].ts - b[1].ts);
+    for (let i = 0; i < sorted.length - CATALOG_CACHE_MAX_ENTRIES; i++) {
+      catalogMemoryCache.delete(sorted[i][0]);
+    }
+  }
+  try {
+    const obj: Record<string, { items: ModrinthProject[]; ts: number }> = {};
+    for (const [k, v] of catalogMemoryCache.entries()) {
+      obj[k] = v;
+    }
+    localStorage.setItem(STORAGE_CATALOG_CACHE_KEY, JSON.stringify(obj));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function installButtonLabel(type: ContentCategory): string {
+  switch (type) {
+    case "shader": return "Установить шейдер";
+    case "resourcepack": return "Установить ресурспак";
+    case "datapack": return "Установить датапак";
+    case "modpack": return "Установить сборку";
+    default: return "Установить";
+  }
+}
+
+function unsupportedVersionLabel(type: ContentCategory): string {
+  switch (type) {
+    case "shader": return "Шейдер не поддерживает текущую версию игры";
+    case "resourcepack": return "Ресурспак не поддерживает текущую версию игры";
+    case "datapack": return "Датапак не поддерживает текущую версию игры";
+    case "modpack": return "Сборка не поддерживает текущую версию игры";
+    default: return "Мод не поддерживает текущую версию игры";
+  }
+}
+
+function targetFolderHint(type: ContentCategory, instanceId: string, worldName?: string): string {
+  switch (type) {
+    case "shader": return "shaderpacks/";
+    case "resourcepack": return "resourcepacks/";
+    case "datapack": return worldName ? `saves/${worldName}/datapacks/` : "datapacks/";
+    case "modpack": return "Новый профиль из .mrpack";
+    default: return `profiles/${instanceId}/mods/`;
+  }
+}
+
+function normalizeMatchToken(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9а-яё]+/gi, "");
+}
+
+function checkProjectInstalledInState(
+  project: ModrinthProject,
+  type: ContentCategory,
+  state: InstalledCatalogState,
+  versions?: ModrinthVersionInfo[]
+): boolean {
+  const trackedKey = `${type}:${project.project_id}`;
+  if ((state.tracked_projects[trackedKey]?.length ?? 0) > 0) {
+    return true;
+  }
+  const files =
+    type === "mod" ? state.mods_files
+      : type === "shader" ? state.shaderpack_files
+        : type === "resourcepack" ? state.resourcepack_files
+          : type === "datapack" ? state.datapack_files
+            : [];
+  if (files.length === 0) return false;
+  const normalizedFiles = files.map(f => f.toLowerCase().replace(/\.disabled$/, ""));
+  if (versions && versions.length > 0) {
+    for (const v of versions) {
+      if (!v.files) continue;
+      for (const vf of v.files) {
+        if (normalizedFiles.includes(vf.filename.toLowerCase())) {
+          return true;
+        }
+      }
+    }
+  }
+  const slugTok = normalizeMatchToken(project.slug);
+  const titleTok = normalizeMatchToken(project.title);
+  if (slugTok.length >= 4 || titleTok.length >= 4) {
+    return normalizedFiles.some(f => {
+      const base = normalizeMatchToken(f.replace(/\.(jar|zip|mrpack)$/i, ""));
+      return (slugTok.length >= 4 && base.includes(slugTok)) || (titleTok.length >= 4 && base.includes(titleTok));
+    });
+  }
+  return false;
+}
+
+const EMPTY_CATALOG_INSTALLED: InstalledCatalogState = {
+  mods_files: [],
+  shaderpack_files: [],
+  resourcepack_files: [],
+  datapack_files: [],
+  tracked_projects: {},
+};
 
 function readCachedMcVersions(): MinecraftVersion[] {
   try {
@@ -495,18 +631,22 @@ const projectTabs = ["Описание", "Список изменений", "В�
 
 function ProjectDetailPage({
   project,
+  projectType,
   mcVersion,
   loader,
   installing,
+  installedState,
   onInstall,
   onPickVersion,
   onBack,
 }: {
   project: ModrinthProject;
+  projectType: ContentCategory;
   mcVersion: string;
   loader: string;
   installing: boolean;
-  onInstall: (opts?: { versionId?: string; mcVersion?: string }) => void;
+  installedState: InstalledCatalogState;
+  onInstall: (opts?: { versionId?: string; mcVersion?: string; worldName?: string }) => void;
   onPickVersion: () => void;
   onBack: () => void;
 }) {
@@ -520,8 +660,8 @@ function ProjectDetailPage({
     setLoading(true);
     Promise.all([
       getModrinthProject(project.project_id).catch(() => null),
-      // Empty mc filter → full version list for the detail page
-      getModrinthVersions(project.project_id, "", loader).catch(() => [] as ModrinthVersionInfo[]),
+      // Empty mc filter -> full version list for the detail page; projectType skips loader filter for non-mods
+      getModrinthVersions(project.project_id, "", loader, projectType).catch(() => [] as ModrinthVersionInfo[]),
     ]).then(([det, vers]) => {
       if (cancelled) return;
       setDetail(det);
@@ -529,11 +669,13 @@ function ProjectDetailPage({
       setLoading(false);
     });
     return () => { cancelled = true; };
-  }, [project.project_id, loader]);
+  }, [project.project_id, loader, projectType]);
 
   const gameVersions = detail?.game_versions ?? project.versions ?? [];
   const platforms = detail?.loaders ?? project.categories ?? [];
   const supportsCurrent = versions.some(v => v.game_versions.includes(mcVersion));
+  const isInstalled = checkProjectInstalledInState(project, projectType, installedState, versions);
+  const btnLabel = installButtonLabel(projectType);
 
   return (
     <section className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 pb-4" aria-label={`Проект ${project.title}`}>
@@ -547,7 +689,10 @@ function ProjectDetailPage({
           <span className="grid size-12 shrink-0 place-items-center rounded-[9px] bg-accent/14 text-warm"><Icon name="cube" size={24}/></span>
         )}
         <div className="min-w-[140px] flex-1">
-          <h1 className="text-xl leading-tight font-bold tracking-tight">{project.title}</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl leading-tight font-bold tracking-tight">{project.title}</h1>
+            {isInstalled && <span className={`${tag} text-[#6eac82]`}>Установлено</span>}
+          </div>
           <p className="mt-1 text-sm text-muted">{project.description}</p>
           <p className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted">
             <span><span className="font-mono text-ink">{formatDownloads(detail?.downloads ?? project.downloads)}</span> загрузок</span>
@@ -555,11 +700,11 @@ function ProjectDetailPage({
             <span>Автор: <span className="text-ink">{project.author}</span></span>
           </p>
           {!supportsCurrent && !loading && (
-            <p className="mt-2 text-xs font-medium text-[#f3c66e]">Мод не поддерживает текущую версию игры</p>
+            <p className="mt-2 text-xs font-medium text-[#f3c66e]">{unsupportedVersionLabel(projectType)}</p>
           )}
         </div>
         <button className={`${primary} shrink-0`} disabled={installing} onClick={onPickVersion}>
-          <Icon name="download" size={15}/>{installing ? "Установка…" : "Установить"}
+          <Icon name="download" size={15}/>{installing ? "Установка…" : btnLabel}
         </button>
       </div>
 
@@ -603,10 +748,10 @@ function ProjectDetailPage({
                   <div key={v.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
                     <div className="min-w-0">
                       <p className="truncate font-medium text-ink">{v.name}</p>
-                      <p className="font-mono text-xs text-muted">{v.version_number} · {v.game_versions.slice(0, 4).join(", ")} · {v.loaders.join(", ")}</p>
+                      <p className="font-mono text-xs text-muted">{v.version_number} · {v.game_versions.slice(0, 4).join(", ")}{v.loaders.length ? ` · ${v.loaders.join(", ")}` : ""}</p>
                     </div>
                     <button className={`${compactControl} text-warm`} disabled={installing} onClick={() => onInstall({ versionId: v.id })}>
-                      Установить
+                      {projectType === "datapack" ? "Выбрать мир" : "Установить"}
                     </button>
                   </div>
                 ))}
@@ -720,6 +865,8 @@ export default function App() {
   // Download & launch progress
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
   const [isLaunching, setIsLaunching] = useState(false);
+  const isLaunchingRef = useRef(false);
+  const launchHoldTimerRef = useRef<number | null>(null);
   const [notice, setNotice] = useState("");
   const [logs, setLogs] = useState<LogEntry[]>(() => [makeLog("INFO", "LVLauncher инициализирован.")]);
 
@@ -731,21 +878,46 @@ export default function App() {
   const [pendingDelete, setPendingDelete] = useState<ModInfo | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
-  // Item 6: Modrinth catalog + categories + detail view
+  // Item 6: Modrinth catalog + categories + detail view + SWR cache
   const [category, setCategory] = useState<ContentCategory>("mod");
-  const [catalogResults, setCatalogResults] = useState<ModrinthProject[]>([]);
+  const [catalogResults, setCatalogResults] = useState<ModrinthProject[]>(() => readCatalogCache(makeCatalogCacheKey("mod", "", "relevance", 0)) ?? []);
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogRevalidating, setCatalogRevalidating] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [catalogSearch, setCatalogSearch] = useState("");
   const [sort, setSort] = useState<(typeof sortOptions)[number]>(sortOptions[0]);
   const [activeProject, setActiveProject] = useState<ModrinthProject | null>(null);
   const [installingIds, setInstallingIds] = useState<Record<string, boolean>>({});
+  const [catalogInstalled, setCatalogInstalled] = useState<InstalledCatalogState>(EMPTY_CATALOG_INSTALLED);
+  const catalogReqSeqRef = useRef(0);
   const [installPicker, setInstallPicker] = useState<{
     project: ModrinthProject;
+    projectType: ContentCategory;
     versions: ModrinthVersionInfo[];
     supportsCurrent: boolean;
     loading: boolean;
+    worlds: string[];
+    selectedWorld: string;
   } | null>(null);
+
+  const clearLaunchHold = useCallback(() => {
+    if (launchHoldTimerRef.current !== null) {
+      window.clearTimeout(launchHoldTimerRef.current);
+      launchHoldTimerRef.current = null;
+    }
+    isLaunchingRef.current = false;
+    setIsLaunching(false);
+    setDownloadProgress(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (launchHoldTimerRef.current !== null) {
+        window.clearTimeout(launchHoldTimerRef.current);
+        launchHoldTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const writeLog = useCallback((label: string, message: string) => {
     const entry = makeLog(label, message);
@@ -829,6 +1001,7 @@ export default function App() {
           unlistenLog = await onGameLog((line) => {
             const exitMatch = line.match(/\[LVLauncher\] Minecraft exited with status:\s*(.+)/);
             if (exitMatch && !/(?:exit code:\s*0|^0$)\s*$/i.test(exitMatch[1].trim())) {
+              clearLaunchHold();
               writeLog("ERROR", line);
               setModal("console");
               return;
@@ -973,7 +1146,7 @@ export default function App() {
       unlistenProgress?.();
       unlistenLog?.();
     };
-  }, [writeLog]);
+  }, [writeLog, clearLaunchHold]);
 
   const runUpdateCheck = useCallback(async (manual = false) => {
     if (!isTauriRuntime()) {
@@ -1151,36 +1324,116 @@ export default function App() {
     };
   }, [activeInstanceDir, activeInstance.name, refreshInstalledMods, writeLog]);
 
-  // Modrinth search (debounced)
-  const runModrinthSearch = useCallback(async () => {
+  // Refresh installed catalog state across mods/shaderpacks/resourcepacks/datapacks/modpacks
+  const refreshCatalogInstalled = useCallback(async () => {
+    if (!isTauriRuntime() || !minecraftGameDir) return;
+    try {
+      const state = await getInstalledCatalogState(minecraftGameDir, activeInstance.id);
+      setCatalogInstalled(state);
+    } catch {
+      // ignore read errors
+    }
+  }, [minecraftGameDir, activeInstance.id]);
+
+  useEffect(() => {
+    if (hydrated && screen === "catalog") {
+      void refreshCatalogInstalled();
+    }
+  }, [hydrated, screen, refreshCatalogInstalled]);
+
+  // Background prefetch first page of popular mods, shaders, and resourcepacks
+  useEffect(() => {
+    if (!hydrated || !isTauriRuntime()) return;
+    const prefetchTypes: ContentCategory[] = ["mod", "shader", "resourcepack"];
+    const timer = window.setTimeout(() => {
+      for (const ptype of prefetchTypes) {
+        const key = makeCatalogCacheKey(ptype, "", "relevance", 0);
+        void searchModrinthMods({
+          query: "",
+          mcVersion: selectedVersion,
+          loader: selectedLoader.toLowerCase(),
+          sort: "relevance",
+          limit: 30,
+          offset: 0,
+          projectType: ptype,
+        })
+          .then(hits => {
+            writeCatalogCache(key, hits);
+          })
+          .catch(() => {
+            // silent prefetch failure
+          });
+      }
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [hydrated, selectedVersion, selectedLoader]);
+
+  // Modrinth search with Stale-While-Revalidate cache (memory + localStorage)
+  const runModrinthSearch = useCallback(async (opts?: { forceLoading?: boolean }) => {
     if (!isTauriRuntime()) return;
-    setCatalogLoading(true);
+    const query = catalogSearch.trim();
+    const sortIdx = sortToIndex[sort];
+    const cacheKey = makeCatalogCacheKey(category, query, sortIdx, 0);
+    const cached = readCatalogCache(cacheKey);
+    const reqSeq = ++catalogReqSeqRef.current;
+
+    if (cached && !opts?.forceLoading) {
+      setCatalogResults(cached);
+      setCatalogLoading(false);
+      setCatalogRevalidating(true);
+    } else {
+      setCatalogLoading(true);
+      setCatalogRevalidating(false);
+      if (!cached) {
+        setCatalogResults([]);
+      }
+    }
     setCatalogError(null);
+
     try {
       const hits = await searchModrinthMods({
-        query: catalogSearch.trim(),
+        query,
         mcVersion: selectedVersion,
         loader: selectedLoader.toLowerCase(),
-        sort: sortToIndex[sort],
+        sort: sortIdx,
         limit: 30,
         offset: 0,
         projectType: category,
       });
-      setCatalogResults(hits);
+      writeCatalogCache(cacheKey, hits);
+      if (catalogReqSeqRef.current === reqSeq) {
+        setCatalogResults(hits);
+      }
     } catch (e) {
-      const msg = String(e);
-      setCatalogError(msg);
-      writeLog("ERROR", `Ошибка поиска Modrinth: ${msg}`);
+      if (catalogReqSeqRef.current === reqSeq && !cached) {
+        const msg = String(e);
+        setCatalogError(msg);
+        writeLog("ERROR", `Ошибка поиска Modrinth: ${msg}`);
+      } else if (catalogReqSeqRef.current === reqSeq) {
+        writeLog("WARN", `Не удалось обновить каталог Modrinth (показан кэш): ${String(e)}`);
+      }
     } finally {
-      setCatalogLoading(false);
+      if (catalogReqSeqRef.current === reqSeq) {
+        setCatalogLoading(false);
+        setCatalogRevalidating(false);
+      }
     }
   }, [catalogSearch, selectedVersion, selectedLoader, sort, category, writeLog]);
 
   useEffect(() => {
     if (!hydrated || screen !== "catalog" || activeProject) return;
-    const timer = window.setTimeout(() => { void runModrinthSearch(); }, 250);
+    const query = catalogSearch.trim();
+    const cacheKey = makeCatalogCacheKey(category, query, sortToIndex[sort], 0);
+    const cached = readCatalogCache(cacheKey);
+    if (cached) {
+      setCatalogResults(cached);
+      setCatalogLoading(false);
+      setCatalogError(null);
+    }
+    const delay = query.length > 0 ? 220 : 0;
+    const timer = window.setTimeout(() => { void runModrinthSearch(); }, delay);
     return () => clearTimeout(timer);
-  }, [hydrated, screen, activeProject, runModrinthSearch]);
+  }, [hydrated, screen, activeProject, catalogSearch, category, sort, runModrinthSearch]);
 
   useEffect(() => {
     if (!notice) return;
@@ -1307,11 +1560,13 @@ export default function App() {
   }
 
   async function handleDownloadOnly() {
+    if (isLaunchingRef.current) return;
     if (!isTauriRuntime()) {
       setNotice("Загрузка доступна только в десктопном приложении Tauri.");
       return;
     }
 
+    isLaunchingRef.current = true;
     setAccountOpen(false);
     setVersionOpen(false);
     setIsLaunching(true);
@@ -1346,12 +1601,12 @@ export default function App() {
       setNotice(`Ошибка загрузки: ${msg}`);
       setModal("console");
     } finally {
-      setIsLaunching(false);
-      setDownloadProgress(null);
+      clearLaunchHold();
     }
   }
 
   async function handleLaunch() {
+    if (isLaunchingRef.current) return;
     if (!isTauriRuntime()) {
       setNotice("Запуск доступен только в десктопном приложении Tauri.");
       return;
@@ -1368,13 +1623,33 @@ export default function App() {
       return;
     }
 
-    // Fire the Rust launch command FIRST before any React state updates or animations
+    // Synchronous double-click lock before any async work or state batching
+    isLaunchingRef.current = true;
+    if (launchHoldTimerRef.current !== null) {
+      window.clearTimeout(launchHoldTimerRef.current);
+      launchHoldTimerRef.current = null;
+    }
+
     const fastVersionId = findInstalledVersionId(
       selectedLoader,
       selectedVersion,
       loaderVersion,
       installedVersions
     );
+
+    // Instant visual feedback in parallel with JVM process spawn
+    setAccountOpen(false);
+    setVersionOpen(false);
+    setIsLaunching(true);
+    setDownloadProgress({
+      stage: "Запуск Minecraft...",
+      file: fastVersionId ?? versionName,
+      current: 1,
+      total: 1,
+      percent: 100,
+    });
+    writeLog("INFO", `Запуск ${fastVersionId ?? versionName} (${ram} МБ ОЗУ)...`);
+
     const launchPromise = fastVersionId
       ? launchMinecraft({
           javaPath,
@@ -1389,24 +1664,16 @@ export default function App() {
         })
       : null;
 
-    // Instant visual feedback in parallel with JVM process spawn
-    setAccountOpen(false);
-    setVersionOpen(false);
-    setIsLaunching(true);
-    setDownloadProgress({
-      stage: "Запуск игры...",
-      file: fastVersionId ?? versionName,
-      current: 1,
-      total: 1,
-      percent: 100,
-    });
-    writeLog("INFO", `Запуск ${fastVersionId ?? versionName} (${ram} МБ ОЗУ)...`);
-
+    let keepLaunchHold = false;
     try {
       if (launchPromise && fastVersionId) {
         try {
           await launchPromise;
           setNotice(`Minecraft ${fastVersionId} запущен.`);
+          keepLaunchHold = true;
+          launchHoldTimerRef.current = window.setTimeout(() => {
+            clearLaunchHold();
+          }, LAUNCH_MIN_HOLD_MS);
           if (closeOnLaunch) {
             await minimizeLauncherWindow();
           }
@@ -1438,7 +1705,7 @@ export default function App() {
 
       getInstalledVersions(gameDir).then(setInstalledVersions).catch(() => {});
 
-      setDownloadProgress({ stage: "Запуск игры...", file: targetVersionId, current: 1, total: 1, percent: 100 });
+      setDownloadProgress({ stage: "Запуск Minecraft...", file: targetVersionId, current: 1, total: 1, percent: 100 });
       writeLog("INFO", `Запуск Minecraft (${targetVersionId}) от имени ${activeAccount.username}...`);
       await launchMinecraft({
         javaPath,
@@ -1453,6 +1720,10 @@ export default function App() {
       });
 
       setNotice(`Minecraft ${targetVersionId} запущен.`);
+      keepLaunchHold = true;
+      launchHoldTimerRef.current = window.setTimeout(() => {
+        clearLaunchHold();
+      }, LAUNCH_MIN_HOLD_MS);
       if (closeOnLaunch) {
         await minimizeLauncherWindow();
       }
@@ -1462,8 +1733,9 @@ export default function App() {
       setNotice(`Ошибка запуска: ${msg}`);
       setModal("console");
     } finally {
-      setIsLaunching(false);
-      setDownloadProgress(null);
+      if (!keepLaunchHold) {
+        clearLaunchHold();
+      }
     }
   }
 
@@ -1574,20 +1846,34 @@ export default function App() {
     }
   }
 
-  async function openInstallPicker(project: ModrinthProject) {
+  async function openInstallPicker(project: ModrinthProject, ptype: ContentCategory = category) {
     if (!isTauriRuntime()) return;
-    setInstallPicker({ project, versions: [], supportsCurrent: false, loading: true });
+    setInstallPicker({
+      project,
+      projectType: ptype,
+      versions: [],
+      supportsCurrent: false,
+      loading: true,
+      worlds: [],
+      selectedWorld: "",
+    });
     setModal("install-mod");
     try {
-      const [forCurrent, all] = await Promise.all([
-        getModrinthVersions(project.project_id, selectedVersion, selectedLoader.toLowerCase()).catch(() => [] as ModrinthVersionInfo[]),
-        getModrinthVersions(project.project_id, "", selectedLoader.toLowerCase()).catch(() => [] as ModrinthVersionInfo[]),
+      const [forCurrent, all, worlds] = await Promise.all([
+        getModrinthVersions(project.project_id, selectedVersion, selectedLoader.toLowerCase(), ptype).catch(() => [] as ModrinthVersionInfo[]),
+        getModrinthVersions(project.project_id, "", selectedLoader.toLowerCase(), ptype).catch(() => [] as ModrinthVersionInfo[]),
+        ptype === "datapack" && minecraftGameDir
+          ? getMinecraftWorlds(minecraftGameDir).catch(() => [] as string[])
+          : Promise.resolve([] as string[]),
       ]);
       setInstallPicker({
         project,
+        projectType: ptype,
         versions: all,
         supportsCurrent: forCurrent.length > 0,
         loading: false,
+        worlds,
+        selectedWorld: worlds[0] ?? "",
       });
     } catch (e) {
       writeLog("ERROR", `Ошибка загрузки версий ${project.title}: ${String(e)}`);
@@ -1595,26 +1881,59 @@ export default function App() {
     }
   }
 
-  async function handleInstallModrinth(project: ModrinthProject, opts?: { versionId?: string; mcVersion?: string }) {
+  async function handleInstallModrinth(
+    project: ModrinthProject,
+    opts?: { versionId?: string; mcVersion?: string; worldName?: string; projectType?: ContentCategory }
+  ) {
     if (!isTauriRuntime()) return;
+    const ptype = opts?.projectType ?? category;
     setInstallingIds(prev => ({ ...prev, [project.project_id]: true }));
     setModal(null);
     setInstallPicker(null);
     try {
-      const targetRoot = category === "mod" ? activeInstanceDir : minecraftGameDir;
+      if (ptype === "modpack") {
+        const res = await installModrinthModpack({
+          projectId: project.project_id,
+          versionId: opts?.versionId ?? null,
+          mcVersion: opts?.mcVersion ?? selectedVersion,
+          gameDir: minecraftGameDir,
+        });
+        const nextInstances = [...instances, res.instance];
+        setInstances(nextInstances);
+        setActiveInstanceId(res.instance.id);
+        setSelectedMods([]);
+        await persistConfig({
+          instances: nextInstances,
+          active_instance_id: res.instance.id,
+        });
+        setNotice(`Сборка «${res.instance.name}» создана (${res.installed_files.length} файлов).`);
+        writeLog(
+          "INFO",
+          `Modrinth (modpack): создан профиль «${res.instance.name}» (${res.instance.loader} ${res.instance.mc_version}), файлов: ${res.installed_files.length}`
+        );
+        await Promise.all([refreshInstalledMods(), refreshCatalogInstalled()]);
+        return;
+      }
+
       const files = await installModrinthMod({
         projectId: project.project_id,
         mcVersion: opts?.mcVersion ?? selectedVersion,
         loader: selectedLoader.toLowerCase(),
-        gameDir: targetRoot,
-        projectType: category,
+        gameDir: minecraftGameDir,
+        projectType: ptype,
         versionId: opts?.versionId ?? null,
+        instanceId: ptype === "mod" ? activeInstance.id : null,
+        worldName: ptype === "datapack" ? (opts?.worldName?.trim() || null) : null,
       });
-      setNotice(`Установлено: ${files.join(", ")}`);
-      writeLog("INFO", `Modrinth (${category}): установлено ${files.join(", ")}`);
-      if (category === "mod") {
+      const destNote = ptype === "datapack" && opts?.worldName
+        ? ` → мир «${opts.worldName}»`
+        : "";
+      setNotice(`Установлено${destNote}: ${files.join(", ")}`);
+      writeLog("INFO", `Modrinth (${ptype}): установлено${destNote} ${files.join(", ")}`);
+      if (ptype === "mod") {
         await refreshInstalledMods();
       }
+      await refreshCatalogInstalled();
     } catch (e) {
       const msg = String(e);
       writeLog("ERROR", `Ошибка установки ${project.title}: ${msg}`);
@@ -2046,11 +2365,19 @@ export default function App() {
         {screen === "catalog" && (activeProject ? (
           <ProjectDetailPage
             project={activeProject}
+            projectType={category}
             mcVersion={selectedVersion}
             loader={selectedLoader.toLowerCase()}
             installing={!!installingIds[activeProject.project_id]}
-            onInstall={opts => void handleInstallModrinth(activeProject, opts)}
-            onPickVersion={() => void openInstallPicker(activeProject)}
+            installedState={catalogInstalled}
+            onInstall={opts => {
+              if (category === "datapack" && !opts?.worldName) {
+                void openInstallPicker(activeProject, category);
+                return;
+              }
+              void handleInstallModrinth(activeProject, { ...opts, projectType: category });
+            }}
+            onPickVersion={() => void openInstallPicker(activeProject, category)}
             onBack={() => setActiveProject(null)}
           />
         ) : (
@@ -2061,7 +2388,18 @@ export default function App() {
                 <button
                   key={cat.id}
                   aria-pressed={category === cat.id}
-                  onClick={() => setCategory(cat.id)}
+                  onClick={() => {
+                    setCategory(cat.id);
+                    const cached = readCatalogCache(makeCatalogCacheKey(cat.id, catalogSearch.trim(), sortToIndex[sort], 0));
+                    if (cached) {
+                      setCatalogResults(cached);
+                      setCatalogLoading(false);
+                      setCatalogError(null);
+                    } else {
+                      setCatalogResults([]);
+                      setCatalogLoading(true);
+                    }
+                  }}
                   className={`h-7 whitespace-nowrap rounded-[7px] border px-2.5 text-xs font-medium ${category === cat.id ? `border-accent/35 ${selectedClass}` : "border-edge bg-panel text-muted hover:bg-hover hover:text-ink"}`}
                 >
                   {cat.label}
@@ -2070,17 +2408,31 @@ export default function App() {
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
               <div className="min-w-[min(100%,180px)] flex-1"><Search value={catalogSearch} onChange={setCatalogSearch} placeholder="Поиск в Modrinth…"/></div>
+              {catalogRevalidating && <span className="shrink-0 text-[11px] text-muted" role="status">Обновление…</span>}
               <Picker label="Сортировка" compact alignEnd sortWidth value={sort} options={sortOptions.map(v => ({ value: v, label: v }))} onChange={v => setSort(v as typeof sort)} face={<span>Сортировка</span>}/>
             </div>
             <div className="min-h-[125px] flex-1 space-y-1 overflow-x-hidden overflow-y-auto overscroll-contain">
-              {catalogLoading && <p className="p-3 text-sm text-muted">Поиск в Modrinth…</p>}
+              {catalogLoading && catalogResults.length === 0 && (
+                <div aria-label="Загрузка каталога" className="space-y-1">
+                  {Array.from({ length: 6 }).map((_, idx) => (
+                    <div key={idx} className="flex min-h-[58px] min-w-0 animate-pulse items-center gap-3 rounded-[9px] border border-edge bg-panel px-3 py-2">
+                      <span className="size-9 shrink-0 rounded-lg bg-hover"/>
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <div className="h-3.5 w-1/3 rounded bg-hover"/>
+                        <div className="h-3 w-3/4 rounded bg-hover"/>
+                      </div>
+                      <div className="h-9 w-24 shrink-0 rounded-[9px] bg-hover"/>
+                    </div>
+                  ))}
+                </div>
+              )}
               {!catalogLoading && catalogError && (
                 <div className={`${surface} flex flex-col items-start gap-2.5 p-4 text-sm`}>
                   <p className="font-medium text-[#f87171]">Не удалось подключиться к Modrinth</p>
                   <p className="break-words text-xs text-muted">
                     Проверьте подключение к интернету или переключите VPN и попробуйте снова. ({catalogError})
                   </p>
-                  <button type="button" className={`${control} border-accent/50 text-warm`} onClick={() => void runModrinthSearch()}>
+                  <button type="button" className={`${control} border-accent/50 text-warm`} onClick={() => void runModrinthSearch({ forceLoading: true })}>
                     Повторить
                   </button>
                 </div>
@@ -2088,17 +2440,22 @@ export default function App() {
               {!catalogLoading && !catalogError && catalogResults.length === 0 && <div className={`${surface} p-4 text-sm text-muted`}>Ничего не найдено в Modrinth.</div>}
               {catalogResults.map(proj => {
                 const busy = !!installingIds[proj.project_id];
+                const installed = checkProjectInstalledInState(proj, category, catalogInstalled);
                 return <div key={proj.project_id} className="flex min-h-[58px] min-w-0 items-center gap-3 rounded-[9px] border border-edge bg-panel px-3 py-2">
                   <button type="button" onClick={() => setActiveProject(proj)} className="flex min-w-0 flex-1 items-center gap-3 text-left hover:opacity-90">
                     {proj.icon_url ? <img src={proj.icon_url} alt="" className="size-9 shrink-0 rounded-lg object-cover"/> : <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-hover text-muted"><Icon name="cube" size={18}/></span>}
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2"><strong className="truncate text-sm font-semibold">{proj.title}</strong><span className="hidden text-xs text-muted sm:inline">{proj.author}</span></div>
+                      <div className="flex items-center gap-2">
+                        <strong className="truncate text-sm font-semibold">{proj.title}</strong>
+                        {installed && <span className={`${tag} py-0.5 text-[11px] text-[#6eac82]`}>Установлено</span>}
+                        <span className="hidden text-xs text-muted sm:inline">{proj.author}</span>
+                      </div>
                       <p className="truncate text-xs text-muted">{proj.description}</p>
                     </div>
                     <span className="hidden shrink-0 font-mono text-xs text-muted min-[800px]:inline">{formatDownloads(proj.downloads)}</span>
                   </button>
-                  <button className={`${control} shrink-0 border-accent/50 text-warm`} disabled={busy} onClick={() => void openInstallPicker(proj)}>
-                    <Icon name="download" size={14}/>{busy ? "Установка…" : "Установить"}
+                  <button className={`${control} shrink-0 ${installed ? "border-edge text-muted" : "border-accent/50 text-warm"}`} disabled={busy} onClick={() => void openInstallPicker(proj, category)}>
+                    <Icon name={installed ? "check" : "download"} size={14}/>{busy ? "Установка…" : installed ? "Установлено" : "Установить"}
                   </button>
                 </div>;
               })}
@@ -2173,47 +2530,93 @@ export default function App() {
       <p className="text-sm leading-relaxed">Удалить выбранные моды (<strong>{selectedMods.length}</strong>) из сборки «{activeInstance.name}»?</p>
       <div className="mt-4 flex justify-end gap-2"><button data-initial className={control} onClick={() => setModal(null)}>Отмена</button><button className={primary} onClick={() => void handleBulkDelete()}>Удалить</button></div>
     </Modal>}
-    {modal === "install-mod" && installPicker && <Modal title={`Установить «${installPicker.project.title}»`} close={() => { setModal(null); setInstallPicker(null); }}>
-      {installPicker.loading ? (
-        <p className="text-sm text-muted">Загрузка доступных версий…</p>
-      ) : (
-        <div className="space-y-3">
-          {!installPicker.supportsCurrent && (
-            <p className="rounded-lg border border-[#3d2c12] bg-[#3d2c12]/35 px-3 py-2 text-xs font-medium text-[#f3c66e]">
-              Мод не поддерживает текущую версию игры
-            </p>
-          )}
-          <button
-            className={`${primary} w-full`}
-            disabled={!installPicker.supportsCurrent || !!installingIds[installPicker.project.project_id]}
-            onClick={() => void handleInstallModrinth(installPicker.project, { mcVersion: selectedVersion })}
-          >
-            Установить на текущую версию [{selectedVersion}]
-          </button>
-          <div>
-            <p className="mb-1.5 text-sm text-muted">Или выберите конкретную версию мода:</p>
-            <div className="max-h-[240px] space-y-1 overflow-x-hidden overflow-y-auto overscroll-contain">
-              {installPicker.versions.length === 0 && <p className="px-1 py-2 text-sm text-muted">Версии не найдены для загрузчика {selectedLoader}.</p>}
-              {installPicker.versions.map(v => (
-                <button
-                  key={v.id}
-                  type="button"
-                  className={`${control} h-auto min-h-11 w-full justify-between whitespace-normal! py-2 text-left`}
-                  disabled={!!installingIds[installPicker.project.project_id]}
-                  onClick={() => void handleInstallModrinth(installPicker.project, { versionId: v.id })}
-                >
-                  <span className="min-w-0">
-                    <strong className="block truncate text-sm">v{v.version_number}</strong>
-                    <span className="block font-mono text-xs text-muted">{v.game_versions.slice(0, 4).join(", ")}</span>
-                  </span>
-                  <Icon name="download" size={14}/>
-                </button>
-              ))}
+    {modal === "install-mod" && installPicker && (() => {
+      const ptype = installPicker.projectType;
+      const modalInstalled = checkProjectInstalledInState(installPicker.project, ptype, catalogInstalled, installPicker.versions);
+      const primaryInstallText = ptype === "mod"
+        ? `Установить на текущую версию [${selectedVersion}]`
+        : `${installButtonLabel(ptype)} [${selectedVersion}]`;
+      const destHint = targetFolderHint(ptype, activeInstance.id, ptype === "datapack" ? installPicker.selectedWorld : undefined);
+      return (
+        <Modal title={`${installButtonLabel(ptype)}: «${installPicker.project.title}»`} close={() => { setModal(null); setInstallPicker(null); }}>
+          {installPicker.loading ? (
+            <p className="text-sm text-muted">Загрузка доступных версий…</p>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+                <span className="font-mono">{destHint}</span>
+                {modalInstalled && <span className={`${tag} text-[#6eac82]`}>Установлено</span>}
+              </div>
+              {ptype === "datapack" && (
+                installPicker.worlds.length > 0 ? (
+                  <div className="space-y-1">
+                    <p className="text-xs text-muted">Выберите мир для установки датапака:</p>
+                    <Picker
+                      label="Мир"
+                      plain
+                      value={installPicker.selectedWorld}
+                      options={installPicker.worlds.map(w => ({ value: w, label: w }))}
+                      onChange={v => setInstallPicker(prev => prev ? { ...prev, selectedWorld: v } : prev)}
+                    />
+                  </div>
+                ) : (
+                  <p className="rounded-lg border border-edge bg-carbon px-3 py-2 text-xs text-muted">
+                    Миры в папке saves не найдены — датапак будет сохранён в <span className="font-mono">datapacks/</span>.
+                  </p>
+                )
+              )}
+              {!installPicker.supportsCurrent && (
+                <p className="rounded-lg border border-[#3d2c12] bg-[#3d2c12]/35 px-3 py-2 text-xs font-medium text-[#f3c66e]">
+                  {unsupportedVersionLabel(ptype)}
+                </p>
+              )}
+              <button
+                className={`${primary} w-full`}
+                disabled={!installPicker.supportsCurrent || !!installingIds[installPicker.project.project_id]}
+                onClick={() => void handleInstallModrinth(installPicker.project, {
+                  mcVersion: selectedVersion,
+                  worldName: ptype === "datapack" ? installPicker.selectedWorld : undefined,
+                  projectType: ptype,
+                })}
+              >
+                {primaryInstallText}
+              </button>
+              <div>
+                <p className="mb-1.5 text-sm text-muted">Или выберите конкретную версию:</p>
+                <div className="max-h-[240px] space-y-1 overflow-x-hidden overflow-y-auto overscroll-contain">
+                  {installPicker.versions.length === 0 && (
+                    <p className="px-1 py-2 text-sm text-muted">
+                      {ptype === "mod"
+                        ? `Версии не найдены для загрузчика ${selectedLoader}.`
+                        : "Доступные версии не найдены."}
+                    </p>
+                  )}
+                  {installPicker.versions.map(v => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      className={`${control} h-auto min-h-11 w-full justify-between whitespace-normal! py-2 text-left`}
+                      disabled={!!installingIds[installPicker.project.project_id]}
+                      onClick={() => void handleInstallModrinth(installPicker.project, {
+                        versionId: v.id,
+                        worldName: ptype === "datapack" ? installPicker.selectedWorld : undefined,
+                        projectType: ptype,
+                      })}
+                    >
+                      <span className="min-w-0">
+                        <strong className="block truncate text-sm">v{v.version_number}</strong>
+                        <span className="block font-mono text-xs text-muted">{v.game_versions.slice(0, 4).join(", ")}</span>
+                      </span>
+                      <Icon name="download" size={14}/>
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
-      )}
-    </Modal>}
+          )}
+        </Modal>
+      );
+    })()}
     {modal === "console" && <Modal title="Отладка и логи игры" consoleMode close={() => setModal(null)}><DebugConsole logs={logs} clear={() => setLogs([])}/></Modal>}
   </main>;
 }
