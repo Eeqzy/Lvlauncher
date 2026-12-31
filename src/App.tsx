@@ -5,6 +5,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   addOfflineAccount,
   closeLauncherWindow,
@@ -58,6 +59,7 @@ import {
   type ModrinthVersionInfo,
 } from "./api/tauri";
 import { AccentLogo } from "./components/AccentLogo";
+import { ColorPicker } from "./components/ColorPicker";
 import { ModMarkdown } from "./components/ModMarkdown";
 import { PlayerAvatar } from "./components/PlayerAvatar";
 
@@ -81,6 +83,9 @@ const glyphs = {
   chevron: "m9 6 6 6-6 6",
   star: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z",
   terminal: "m4 6 6 6-6 6m9 0h7",
+  edit: "M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z",
+  image: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm4.5 4.5a1.5 1.5 0 1 0 0 .01M21 15l-5-5-6 6-3-3-4 4",
+  telegram: "M21.5 4.5 2.5 11.8c-.8.3-.8 1.4 0 1.7l4.6 1.6 1.8 5.4c.2.7 1.1.9 1.6.4l2.7-2.6 4.7 3.4c.6.4 1.5.1 1.7-.6l3-15.4c.2-.9-.7-1.6-1.5-1.2ZM8.8 14.3l9.2-5.8-7.4 7.1-.3 3.2-1.5-4.5Z",
 };
 type IconName = keyof typeof glyphs | "play";
 function Icon({ name, size = 16, filled = false }: { name: IconName; size?: number; filled?: boolean }) {
@@ -109,7 +114,7 @@ const sortToIndex: Record<(typeof sortOptions)[number], string> = {
 };
 
 type Screen = "home" | "mods" | "catalog" | "settings";
-type ModalName = "delete" | "delete-bulk" | "console" | "pack" | "install-mod";
+type ModalName = "delete" | "delete-bulk" | "console" | "pack" | "delete-pack" | "install-mod";
 type UpdateUiStatus = "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "error";
 
 const surface = "rounded-xl border border-edge bg-panel";
@@ -537,6 +542,24 @@ function Snowfall() {
   </div>;
 }
 
+function applyAccentCssVars(hex: string, light: boolean) {
+  const root = document.documentElement;
+  root.style.setProperty("--color-accent", hex);
+  const tokens = accentTokens(hex, light) as Record<string, string>;
+  if (tokens["--color-warm"]) root.style.setProperty("--color-warm", tokens["--color-warm"]);
+  if (tokens["--color-on-accent"]) root.style.setProperty("--color-on-accent", tokens["--color-on-accent"]);
+}
+
+function openExternalLink(url: string) {
+  if (isTauriRuntime()) {
+    void openUrl(url).catch(() => {
+      window.open(url, "_blank", "noopener,noreferrer");
+    });
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
 function AboutLauncher({
   versionLabel,
   accent,
@@ -593,8 +616,21 @@ function AboutLauncher({
         </div>
       )}
     </div>
-    <div className="flex flex-wrap items-center gap-x-4 px-4 py-1">
-      <a className="inline-flex min-h-10 items-center gap-1.5 rounded-md text-sm text-warm hover:underline" href="https://github.com/Eeqzy/Lvlauncher" target="_blank" rel="noreferrer">GitHub<Icon name="external" size={13}/></a>
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2">
+      <button
+        type="button"
+        onClick={() => openExternalLink("https://github.com/Eeqzy/Lvlauncher")}
+        className="inline-flex min-h-9 items-center gap-1.5 rounded-md text-sm text-warm hover:underline"
+      >
+        GitHub<Icon name="external" size={13}/>
+      </button>
+      <button
+        type="button"
+        onClick={() => openExternalLink("https://t.me/+XDrgxzXNKwo3NzVi")}
+        className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[#2AABEE]/35 bg-[#2AABEE]/12 px-3 text-sm font-medium text-[#59c0f5] hover:bg-[#2AABEE]/20"
+      >
+        <Icon name="telegram" size={15}/>Telegram<Icon name="external" size={12}/>
+      </button>
     </div>
   </section>;
 }
@@ -603,6 +639,15 @@ function Appearance({ theme, accent, setTheme, setAccent, snow, toggleSnow }: { 
   const [hex, setHex] = useState(accent);
   useEffect(() => { setHex(accent); }, [accent]);
   const validHex = /^#[0-9a-f]{6}$/i.test(hex.trim());
+  const previewAccent = useCallback((nextHex: string) => {
+    setHex(nextHex);
+    applyAccentCssVars(nextHex, theme === "light");
+  }, [theme]);
+  const commitAccent = useCallback((nextHex: string) => {
+    const upper = nextHex.toUpperCase();
+    setHex(upper);
+    setAccent(upper);
+  }, [setAccent]);
   return <section className={`${surface} divide-y divide-edge`} aria-labelledby="appearance-title">
     <h2 id="appearance-title" className="flex items-center gap-2 px-4 py-3 text-[15px]"><span className="text-muted"><Icon name="gear"/></span>Кастомизация</h2>
     <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2">
@@ -614,9 +659,11 @@ function Appearance({ theme, accent, setTheme, setAccent, snow, toggleSnow }: { 
     <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2">
       <span className="text-sm text-muted">Цвет акцента</span>
       <div aria-label="Цвет акцента" className="flex flex-wrap items-center">
-        {accents.map(([label, color]) => <button key={color} aria-label={label} aria-pressed={accent === color} onClick={() => { setAccent(color); setHex(color); }} className="grid size-10 place-items-center rounded-lg hover:bg-hover"><span style={{ backgroundColor: color }} className={`size-6 rounded-full border border-slider ${accent === color ? "ring-2 ring-warm ring-offset-2 ring-offset-panel" : ""}`}/></button>)}
-        <label className="relative grid size-10 place-items-center rounded-lg hover:bg-hover focus-within:ring-2 focus-within:ring-warm"><span style={{ backgroundColor: accent }} className="grid size-6 place-items-center rounded-full border border-slider text-on-accent"><Icon name="plus" size={14}/></span><input type="color" aria-label="Выбрать собственный цвет" value={accent} onChange={e => { const value = e.target.value.toUpperCase(); setAccent(value); setHex(value); }} className="absolute inset-0 size-full cursor-pointer opacity-0"/></label>
-        <input aria-label="HEX-код цвета акцента" aria-invalid={!validHex} maxLength={7} value={hex} onBlur={() => { if (!validHex) setHex(accent); }} onChange={e => { const value = e.target.value; setHex(value); if (/^#[0-9a-f]{6}$/i.test(value)) setAccent(value.toUpperCase()); }} className={`${inputClass} ml-1 w-[96px]! font-mono uppercase`} spellCheck={false}/>
+        {accents.map(([label, color]) => <button key={color} aria-label={label} aria-pressed={accent === color} onClick={() => commitAccent(color)} className="grid size-10 place-items-center rounded-lg hover:bg-hover"><span style={{ backgroundColor: color }} className={`size-6 rounded-full border border-slider ${accent === color ? "ring-2 ring-warm ring-offset-2 ring-offset-panel" : ""}`}/></button>)}
+        <ColorPicker value={hex} onPreview={previewAccent} onCommit={commitAccent}>
+          <span style={{ backgroundColor: validHex ? hex : accent }} className="grid size-6 place-items-center rounded-full border border-slider text-on-accent"><Icon name="plus" size={14}/></span>
+        </ColorPicker>
+        <input aria-label="HEX-код цвета акцента" aria-invalid={!validHex} maxLength={7} value={hex} onBlur={() => { if (!validHex) { setHex(accent); applyAccentCssVars(accent, theme === "light"); } }} onChange={e => { const value = e.target.value; setHex(value); if (/^#[0-9a-f]{6}$/i.test(value)) { previewAccent(value.toUpperCase()); commitAccent(value.toUpperCase()); } }} className={`${inputClass} ml-1 w-[96px]! font-mono uppercase`} spellCheck={false}/>
       </div>
     </div>
     <div className="flex items-center justify-between gap-2 px-4 py-1">
@@ -627,7 +674,18 @@ function Appearance({ theme, accent, setTheme, setAccent, snow, toggleSnow }: { 
 }
 
 // Item 6: Project Detail Page for Modrinth
-const projectTabs = ["Описание", "Список изменений", "Версии"] as const;
+const projectTabs = ["Описание", "Галерея", "Список изменений", "Версии"] as const;
+
+function modrinthOriginalUrl(projectType: ContentCategory, slug: string): string {
+  const pathMap: Record<ContentCategory, string> = {
+    mod: "mod",
+    resourcepack: "resourcepack",
+    datapack: "datapack",
+    shader: "shader",
+    modpack: "modpack",
+  };
+  return `https://modrinth.com/${pathMap[projectType] || "project"}/${encodeURIComponent(slug)}`;
+}
 
 function ProjectDetailPage({
   project,
@@ -654,10 +712,12 @@ function ProjectDetailPage({
   const [detail, setDetail] = useState<ModrinthProjectDetail | null>(null);
   const [versions, setVersions] = useState<ModrinthVersionInfo[]>([]);
   const [loading, setLoading] = useState(true);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setLightboxIndex(null);
     Promise.all([
       getModrinthProject(project.project_id).catch(() => null),
       // Empty mc filter -> full version list for the detail page; projectType skips loader filter for non-mods
@@ -670,6 +730,20 @@ function ProjectDetailPage({
     });
     return () => { cancelled = true; };
   }, [project.project_id, loader, projectType]);
+
+  const gallery = (detail?.gallery ?? []).slice().sort((a, b) => (a.ordering ?? 0) - (b.ordering ?? 0));
+  const originalUrl = modrinthOriginalUrl(projectType, detail?.slug || project.slug || project.project_id);
+
+  useEffect(() => {
+    if (lightboxIndex === null || gallery.length === 0) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxIndex(null);
+      else if (e.key === "ArrowRight") setLightboxIndex(i => i === null ? null : (i + 1) % gallery.length);
+      else if (e.key === "ArrowLeft") setLightboxIndex(i => i === null ? null : (i - 1 + gallery.length) % gallery.length);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxIndex, gallery.length]);
 
   const gameVersions = detail?.game_versions ?? project.versions ?? [];
   const platforms = detail?.loaders ?? project.categories ?? [];
@@ -703,15 +777,26 @@ function ProjectDetailPage({
             <p className="mt-2 text-xs font-medium text-[#f3c66e]">{unsupportedVersionLabel(projectType)}</p>
           )}
         </div>
-        <button className={`${primary} shrink-0`} disabled={installing} onClick={onPickVersion}>
-          <Icon name="download" size={15}/>{installing ? "Установка…" : btnLabel}
-        </button>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className={`${control} min-h-11 text-warm`}
+            onClick={() => openExternalLink(originalUrl)}
+            title={`Открыть страницу на Modrinth: ${originalUrl}`}
+          >
+            <Icon name="external" size={15}/>Оригинал
+          </button>
+          <button className={`${primary} shrink-0`} disabled={installing} onClick={onPickVersion}>
+            <Icon name="download" size={15}/>{installing ? "Установка…" : btnLabel}
+          </button>
+        </div>
       </div>
 
       <div aria-label="Разделы проекта" className="my-2 flex flex-wrap gap-1 border-b border-divider">
         {projectTabs.map(item => (
-          <button key={item} aria-pressed={tab === item} className={`min-h-10 rounded-t-[9px] border-b-2 px-3 text-sm font-medium ${tab === item ? `border-accent ${selectedClass}` : "border-transparent text-muted hover:bg-hover"}`} onClick={() => setTab(item)}>
+          <button key={item} aria-pressed={tab === item} className={`inline-flex min-h-10 items-center gap-1.5 rounded-t-[9px] border-b-2 px-3 text-sm font-medium ${tab === item ? `border-accent ${selectedClass}` : "border-transparent text-muted hover:bg-hover"}`} onClick={() => setTab(item)}>
             {item}
+            {item === "Галерея" && gallery.length > 0 && <span className="rounded-md bg-hover px-1.5 py-0.5 font-mono text-[11px] text-muted">{gallery.length}</span>}
           </button>
         ))}
       </div>
@@ -722,6 +807,51 @@ function ProjectDetailPage({
             <p className="text-muted">Загрузка сведений о проекте…</p>
           ) : tab === "Описание" ? (
             <ModMarkdown content={detail?.body || project.description} />
+          ) : tab === "Галерея" ? (
+            gallery.length > 0 ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {gallery.map((img, idx) => (
+                  <button
+                    key={img.url + idx}
+                    type="button"
+                    onClick={() => setLightboxIndex(idx)}
+                    className="group flex flex-col overflow-hidden rounded-xl border border-edge bg-carbon text-left transition-colors hover:border-accent/60"
+                  >
+                    <div className="relative aspect-video w-full overflow-hidden bg-frame">
+                      <img
+                        src={img.url}
+                        alt={img.title || `Скриншот ${idx + 1}`}
+                        loading="lazy"
+                        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                      />
+                      {img.featured && (
+                        <span className="absolute left-2 top-2 rounded-md bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-warm">
+                          Обложка
+                        </span>
+                      )}
+                    </div>
+                    {(img.title || img.description) && (
+                      <div className="space-y-0.5 p-2.5">
+                        {img.title && <p className="truncate text-sm font-medium text-ink">{img.title}</p>}
+                        {img.description && <p className="line-clamp-2 text-xs text-muted">{img.description}</p>}
+                      </div>
+                    )}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="flex flex-col items-center justify-center gap-2 py-8 text-center text-muted">
+                <Icon name="image" size={28}/>
+                <p>У этого проекта нет скриншотов в галерее.</p>
+                <button
+                  type="button"
+                  onClick={() => openExternalLink(originalUrl)}
+                  className={`${compactControl} mt-1 text-warm`}
+                >
+                  <Icon name="external" size={13}/>Открыть на Modrinth
+                </button>
+              </div>
+            )
           ) : tab === "Список изменений" ? (
             versions.length ? (
               <div className="space-y-4">
@@ -778,8 +908,73 @@ function ProjectDetailPage({
               </div>
             </div>
           )}
+          <div className="border-t border-edge pt-2.5">
+            <button
+              type="button"
+              onClick={() => openExternalLink(originalUrl)}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-[9px] border border-edge bg-carbon px-2.5 py-2 text-xs font-medium text-warm hover:bg-hover"
+            >
+              <Icon name="external" size={13}/>Открыть на Modrinth
+            </button>
+          </div>
         </aside>
       </div>
+
+      {lightboxIndex !== null && gallery[lightboxIndex] && createPortal(
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Просмотр изображения"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+          onClick={() => setLightboxIndex(null)}
+        >
+          <div className="relative flex max-h-[85vh] max-w-[92vw] flex-col items-center" onClick={e => e.stopPropagation()}>
+            <img
+              src={gallery[lightboxIndex].raw_url || gallery[lightboxIndex].url}
+              alt={gallery[lightboxIndex].title || `Скриншот ${lightboxIndex + 1}`}
+              className="max-h-[76vh] max-w-[90vw] rounded-xl border border-edge object-contain shadow-[0_12px_40px_#000000aa]"
+            />
+            {(gallery[lightboxIndex].title || gallery[lightboxIndex].description) && (
+              <div className="mt-2.5 max-w-2xl text-center">
+                {gallery[lightboxIndex].title && <p className="text-sm font-semibold text-white">{gallery[lightboxIndex].title}</p>}
+                {gallery[lightboxIndex].description && <p className="mt-0.5 text-xs text-white/75">{gallery[lightboxIndex].description}</p>}
+              </div>
+            )}
+            <div className="mt-3 flex items-center gap-2">
+              {gallery.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    className={`${compactControl} text-ink`}
+                    onClick={() => setLightboxIndex(i => i === null ? null : (i - 1 + gallery.length) % gallery.length)}
+                  >
+                    <Icon name="back" size={14}/>Назад
+                  </button>
+                  <span className="px-2 font-mono text-xs text-white/80">{lightboxIndex + 1} / {gallery.length}</span>
+                  <button
+                    type="button"
+                    className={`${compactControl} text-ink`}
+                    onClick={() => setLightboxIndex(i => i === null ? null : (i + 1) % gallery.length)}
+                  >
+                    Далее<Icon name="arrow" size={14}/>
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className={`${compactControl} text-warm`}
+                onClick={() => openExternalLink(gallery[lightboxIndex].raw_url || gallery[lightboxIndex].url)}
+              >
+                <Icon name="external" size={13}/>Открыть оригинал
+              </button>
+              <button type="button" className={compactControl} onClick={() => setLightboxIndex(null)}>
+                <Icon name="x" size={14}/>Закрыть
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
     </section>
   );
 }
@@ -823,6 +1018,7 @@ export default function App() {
   // Item 4: Instances / Profiles
   const [instances, setInstances] = useState<InstanceProfile[]>([createDefaultInstance()]);
   const [activeInstanceId, setActiveInstanceId] = useState("default");
+  const [editingInstanceId, setEditingInstanceId] = useState<string | null>(null);
   const [instanceDraft, setInstanceDraft] = useState({
     name: "",
     icon: "cube" as IconName,
@@ -953,10 +1149,7 @@ export default function App() {
   useLayoutEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = theme;
-    root.style.setProperty("--color-accent", accent);
-    const tokens = accentTokens(accent, theme === "light") as Record<string, string>;
-    if (tokens["--color-warm"]) root.style.setProperty("--color-warm", tokens["--color-warm"]);
-    if (tokens["--color-on-accent"]) root.style.setProperty("--color-on-accent", tokens["--color-on-accent"]);
+    applyAccentCssVars(accent, theme === "light");
     try {
       localStorage.setItem(STORAGE_THEME_KEY, theme);
       localStorage.setItem(STORAGE_ACCENT_KEY, accent);
@@ -1539,10 +1732,52 @@ export default function App() {
     }
   }
 
-  function handleCreateInstance(e: FormEvent) {
+  function openCreateInstanceModal() {
+    setEditingInstanceId(null);
+    setInstanceDraft({ name: "", icon: "cube", mc_version: selectedVersion, loader: selectedLoader });
+    setModal("pack");
+  }
+
+  function openEditInstanceModal(inst: InstanceProfile) {
+    const instLoader = (loaders.find(l => l.toLowerCase() === inst.loader.toLowerCase()) ?? "Vanilla") as Loader;
+    setEditingInstanceId(inst.id);
+    setInstanceDraft({
+      name: inst.name,
+      icon: (inst.icon as IconName) || "cube",
+      mc_version: inst.mc_version,
+      loader: instLoader,
+    });
+    setModal("pack");
+  }
+
+  function handleSaveInstance(e: FormEvent) {
     e.preventDefault();
     const name = instanceDraft.name.trim();
     if (!name) return;
+    if (editingInstanceId) {
+      const nextLoader = instanceDraft.loader.toLowerCase();
+      setInstances(prev => {
+        const next = prev.map(inst => {
+          if (inst.id !== editingInstanceId) return inst;
+          const versionChanged = inst.mc_version !== instanceDraft.mc_version || inst.loader.toLowerCase() !== nextLoader;
+          return {
+            ...inst,
+            name,
+            icon: instanceDraft.icon,
+            mc_version: instanceDraft.mc_version,
+            loader: nextLoader,
+            loader_version: versionChanged ? "" : inst.loader_version,
+          };
+        });
+        void persistConfig({ instances: next });
+        return next;
+      });
+      setModal(null);
+      setEditingInstanceId(null);
+      setNotice(`Сборка «${name}» обновлена.`);
+      writeLog("INFO", `Обновлена сборка «${name}» (${instanceDraft.loader} ${instanceDraft.mc_version}).`);
+      return;
+    }
     const newInst: InstanceProfile = {
       id: `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "pack"}-${Date.now().toString(36)}`,
       name,
@@ -1551,12 +1786,31 @@ export default function App() {
       loader: instanceDraft.loader.toLowerCase(),
       loader_version: "",
     };
-    setInstances(prev => [...prev, newInst]);
+    const nextInstances = [...instances, newInst];
+    setInstances(nextInstances);
     setActiveInstanceId(newInst.id);
     setSelectedMods([]);
+    void persistConfig({ instances: nextInstances, active_instance_id: newInst.id });
     setModal(null);
     setNotice(`Создана сборка «${name}».`);
     writeLog("INFO", `Создана сборка «${name}» (${instanceDraft.loader} ${instanceDraft.mc_version}).`);
+  }
+
+  function handleConfirmDeleteInstance() {
+    if (instances.length <= 1) {
+      setModal(null);
+      return;
+    }
+    const removed = activeInstance;
+    const nextInstances = instances.filter(i => i.id !== removed.id);
+    const nextActiveId = nextInstances[0].id;
+    setInstances(nextInstances);
+    setActiveInstanceId(nextActiveId);
+    setSelectedMods([]);
+    void persistConfig({ instances: nextInstances, active_instance_id: nextActiveId });
+    setModal(null);
+    setNotice(`Сборка «${removed.name}» удалена.`);
+    writeLog("INFO", `Удалена сборка «${removed.name}» (${removed.id}).`);
   }
 
   async function handleDownloadOnly() {
@@ -2135,7 +2389,30 @@ export default function App() {
             <div className="flex min-w-0 flex-col gap-3">
               {/* Item 4: Active Instance / Profile Card */}
               <article className={`${surface} flex min-w-0 flex-col`}>
-                <div className="flex h-12 shrink-0 items-center border-b border-edge px-3.5"><h2 className="flex items-center gap-2 text-sm font-medium"><span className="text-muted"><Icon name="layers" size={17}/></span>Активная сборка</h2></div>
+                <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-edge px-3.5">
+                  <h2 className="flex items-center gap-2 text-sm font-medium"><span className="text-muted"><Icon name="layers" size={17}/></span>Активная сборка</h2>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      className="grid size-8 place-items-center rounded-[8px] text-muted hover:bg-hover hover:text-ink"
+                      aria-label="Изменить активную сборку"
+                      title="Изменить сборку"
+                      onClick={() => openEditInstanceModal(activeInstance)}
+                    >
+                      <Icon name="edit" size={15}/>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={instances.length <= 1}
+                      className="grid size-8 place-items-center rounded-[8px] text-muted hover:bg-hover hover:text-[#f27979] disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted"
+                      aria-label="Удалить активную сборку"
+                      title={instances.length <= 1 ? "Нельзя удалить единственную сборку" : "Удалить сборку"}
+                      onClick={() => setModal("delete-pack")}
+                    >
+                      <Icon name="trash" size={15}/>
+                    </button>
+                  </div>
+                </div>
                 <div className="flex flex-col gap-2 p-3.5">
                   <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_44px] items-center gap-1">
                     <Picker
@@ -2164,10 +2441,7 @@ export default function App() {
                     />
                   )}
                   <button
-                    onClick={() => {
-                      setInstanceDraft({ name: "", icon: "cube", mc_version: selectedVersion, loader: selectedLoader });
-                      setModal("pack");
-                    }}
+                    onClick={openCreateInstanceModal}
                     className="flex min-h-10 items-center justify-center gap-2 rounded-[9px] border border-dashed border-edge px-2 text-sm font-medium text-warm hover:bg-hover"
                   >
                     <Icon name="plus" size={15}/>Новая сборка
@@ -2300,7 +2574,9 @@ export default function App() {
             <div className="min-w-0 basis-[150px]">
               <Picker label="Сборка" plain compact value={activeInstance.id} options={instanceOptions} onChange={id => { setActiveInstanceId(id); setSelectedMods([]); }}/>
             </div>
-            <button className={`${compactControl} text-warm`} onClick={() => { setInstanceDraft({ name: "", icon: "cube", mc_version: selectedVersion, loader: selectedLoader }); setModal("pack"); }}><Icon name="plus" size={14}/>Создать</button>
+            <button className={`${compactControl} text-warm`} onClick={openCreateInstanceModal}><Icon name="plus" size={14}/>Создать</button>
+            <button className={compactControl} title="Изменить сборку" aria-label="Изменить сборку" onClick={() => openEditInstanceModal(activeInstance)}><Icon name="edit" size={14}/></button>
+            <button className={`${compactControl} hover:text-[#f27979] disabled:opacity-40`} disabled={instances.length <= 1} title={instances.length <= 1 ? "Нельзя удалить единственную сборку" : "Удалить сборку"} aria-label="Удалить сборку" onClick={() => setModal("delete-pack")}><Icon name="trash" size={14}/></button>
             <Search value={modSearch} onChange={setModSearch} placeholder="Поиск установленных модов…"/>
             <button className={compactControl} onClick={() => void refreshInstalledMods()}>Обновить</button>
           </div>
@@ -2502,8 +2778,8 @@ export default function App() {
       {notice && <div role="status" className={`${surface} pointer-events-none absolute right-3 ${screen === "home" ? "bottom-[82px]" : "bottom-3"} z-30 max-w-[calc(100%-24px)] px-3 py-2 text-sm text-ink shadow-[0_8px_24px_#00000050]`}><span className="mr-2 inline-flex align-middle text-warm"><Icon name="check" size={14}/></span>{notice}</div>}
     </div>
 
-    {modal === "pack" && <Modal title="Создать сборку" close={() => setModal(null)}>
-      <form className="space-y-3" onSubmit={handleCreateInstance}>
+    {modal === "pack" && <Modal title={editingInstanceId ? "Изменить сборку" : "Создать сборку"} close={() => { setModal(null); setEditingInstanceId(null); }}>
+      <form className="space-y-3" onSubmit={handleSaveInstance}>
         <label className="block space-y-1 text-sm"><span>Название</span><input data-initial className={inputClass} placeholder="Например, Выживание" value={instanceDraft.name} onChange={e => setInstanceDraft(d => ({ ...d, name: e.target.value }))} maxLength={38} required/></label>
         <div className="space-y-1 text-sm">
           <span>Иконка</span>
@@ -2519,8 +2795,18 @@ export default function App() {
           <Picker label="Загрузчик" value={instanceDraft.loader} options={loaders.map(l => ({ value: l, label: l }))} onChange={v => setInstanceDraft(d => ({ ...d, loader: v as Loader }))}/>
           <Picker label="Версия" value={instanceDraft.mc_version} options={availableMcList.slice(0, 40).map(v => ({ value: v, label: v }))} onChange={v => setInstanceDraft(d => ({ ...d, mc_version: v }))}/>
         </div>
-        <div className="flex justify-end gap-2 pt-1"><button type="button" className={control} onClick={() => setModal(null)}>Отмена</button><button className={primary} disabled={!instanceDraft.name.trim()}>Создать</button></div>
+        <div className="flex justify-end gap-2 pt-1">
+          <button type="button" className={control} onClick={() => { setModal(null); setEditingInstanceId(null); }}>Отмена</button>
+          <button className={primary} disabled={!instanceDraft.name.trim()}>{editingInstanceId ? "Сохранить" : "Создать"}</button>
+        </div>
       </form>
+    </Modal>}
+    {modal === "delete-pack" && <Modal title="Удалить сборку" close={() => setModal(null)}>
+      <p className="break-words text-sm leading-relaxed">Точно удалить сборку <strong>«{activeInstance.name}»</strong> ({selectedLoader} · {selectedVersion}) из списка? Файлы на диске затронуты не будут.</p>
+      <div className="mt-4 flex justify-end gap-2">
+        <button data-initial className={control} onClick={() => setModal(null)}>Отмена</button>
+        <button className="inline-flex min-h-11 items-center justify-center gap-2 rounded-[10px] bg-[#d94b4b] px-4 text-sm font-bold text-white hover:opacity-90" onClick={handleConfirmDeleteInstance}>Удалить</button>
+      </div>
     </Modal>}
     {modal === "delete" && pendingDelete && <Modal title="Удалить мод" close={() => setModal(null)}>
       <p className="break-words text-sm leading-relaxed">Точно удалить мод <strong>«{pendingDelete.name}»</strong> ({pendingDelete.file_name})?</p>

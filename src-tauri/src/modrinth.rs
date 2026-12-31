@@ -76,6 +76,23 @@ pub struct ModrinthProject {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModrinthGalleryImage {
+    pub url: String,
+    #[serde(default)]
+    pub raw_url: Option<String>,
+    #[serde(default)]
+    pub featured: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub created: Option<String>,
+    #[serde(default)]
+    pub ordering: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModrinthProjectDetail {
     pub id: String,
     pub slug: String,
@@ -89,6 +106,8 @@ pub struct ModrinthProjectDetail {
     pub game_versions: Vec<String>,
     pub loaders: Vec<String>,
     pub project_type: String,
+    #[serde(default)]
+    pub gallery: Vec<ModrinthGalleryImage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

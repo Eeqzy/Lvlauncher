@@ -57,6 +57,16 @@ export interface ModrinthProject {
   date_modified: string;
 }
 
+export interface ModrinthGalleryImage {
+  url: string;
+  raw_url?: string | null;
+  featured: boolean;
+  title?: string | null;
+  description?: string | null;
+  created?: string | null;
+  ordering?: number;
+}
+
 export interface ModrinthProjectDetail {
   id: string;
   slug: string;
@@ -70,6 +80,7 @@ export interface ModrinthProjectDetail {
   game_versions: string[];
   loaders: string[];
   project_type: string;
+  gallery?: ModrinthGalleryImage[];
 }
 
 export interface ModrinthVersionFileInfo {
