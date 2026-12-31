@@ -926,8 +926,12 @@ pub async fn install_modrinth_modpack(
         let mut archive = ZipArchive::new(cursor)
             .map_err(|e| format!("Ошибка повторного чтения .mrpack: {}", e))?;
 
+        let mut total_extracted: u64 = 0;
+        const MAX_OVERRIDE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+        const MAX_OVERRIDE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
         for i in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(i)
                 .map_err(|e| format!("Ошибка чтения записи архива: {}", e))?;
             if entry.is_dir() {
@@ -962,8 +966,16 @@ pub async fn install_modrinth_modpack(
             }
             let mut out = fs::File::create(&dest)
                 .map_err(|e| format!("Ошибка создания файла {}: {}", rel, e))?;
-            io::copy(&mut entry, &mut out)
+            let remaining = MAX_OVERRIDE_TOTAL_BYTES.saturating_sub(total_extracted);
+            let limit = MAX_OVERRIDE_FILE_BYTES.min(remaining);
+            let mut limited = io::Read::take(entry, limit.saturating_add(1));
+            let written = io::copy(&mut limited, &mut out)
                 .map_err(|e| format!("Ошибка распаковки {}: {}", rel, e))?;
+            if written > limit {
+                let _ = fs::remove_file(&dest);
+                return Err(format!("Превышен допустимый размер файла при распаковке: {}", rel));
+            }
+            total_extracted = total_extracted.saturating_add(written);
         }
     }
 

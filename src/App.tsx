@@ -551,13 +551,15 @@ function applyAccentCssVars(hex: string, light: boolean) {
 }
 
 function openExternalLink(url: string) {
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return;
   if (isTauriRuntime()) {
-    void openUrl(url).catch(() => {
-      window.open(url, "_blank", "noopener,noreferrer");
+    void openUrl(trimmed).catch(() => {
+      window.open(trimmed, "_blank", "noopener,noreferrer");
     });
     return;
   }
-  window.open(url, "_blank", "noopener,noreferrer");
+  window.open(trimmed, "_blank", "noopener,noreferrer");
 }
 
 function AboutLauncher({
@@ -616,20 +618,20 @@ function AboutLauncher({
         </div>
       )}
     </div>
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2">
+    <div className="flex flex-wrap items-center gap-x-4 px-4 py-1">
       <button
         type="button"
         onClick={() => openExternalLink("https://github.com/Eeqzy/Lvlauncher")}
-        className="inline-flex min-h-9 items-center gap-1.5 rounded-md text-sm text-warm hover:underline"
+        className="inline-flex min-h-10 items-center gap-1.5 rounded-md text-sm text-warm hover:underline"
       >
         GitHub<Icon name="external" size={13}/>
       </button>
       <button
         type="button"
         onClick={() => openExternalLink("https://t.me/+XDrgxzXNKwo3NzVi")}
-        className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[#2AABEE]/35 bg-[#2AABEE]/12 px-3 text-sm font-medium text-[#59c0f5] hover:bg-[#2AABEE]/20"
+        className="inline-flex min-h-10 items-center gap-1.5 rounded-md text-sm text-warm hover:underline"
       >
-        <Icon name="telegram" size={15}/>Telegram<Icon name="external" size={12}/>
+        Telegram<Icon name="external" size={13}/>
       </button>
     </div>
   </section>;
@@ -784,7 +786,7 @@ function ProjectDetailPage({
             onClick={() => openExternalLink(originalUrl)}
             title={`Открыть страницу на Modrinth: ${originalUrl}`}
           >
-            <Icon name="external" size={15}/>Оригинал
+            <Icon name="external" size={15}/>Modrinth
           </button>
           <button className={`${primary} shrink-0`} disabled={installing} onClick={onPickVersion}>
             <Icon name="download" size={15}/>{installing ? "Установка…" : btnLabel}

@@ -277,7 +277,20 @@ async fn get_loader_versions(
 
 #[tauri::command]
 fn open_game_folder(path: String) -> Result<(), String> {
-    let target = std::path::PathBuf::from(&path);
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Путь к папке игры не указан".to_string());
+    }
+    let target = std::path::PathBuf::from(trimmed);
+    if !target.is_absolute() {
+        return Err("Путь к папке игры должен быть абсолютным".to_string());
+    }
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Небезопасный путь к папке игры".to_string());
+    }
     std::fs::create_dir_all(&target)
         .map_err(|e| format!("Не удалось создать папку игры: {}", e))?;
 

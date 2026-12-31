@@ -328,7 +328,7 @@ fn extract_natives(
             .map_err(|e| format!("Ошибка чтения zip {:?}: {}", jar_path, e))?;
 
         for i in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(i)
                 .map_err(|e| format!("Ошибка чтения элемента zip: {}", e))?;
             let name = entry.name().to_string();
@@ -358,8 +358,14 @@ fn extract_natives(
             }
             let mut out_file = File::create(&out_path)
                 .map_err(|e| format!("Ошибка создания {:?}: {}", out_path, e))?;
-            io::copy(&mut entry, &mut out_file)
+            const MAX_NATIVE_BYTES: u64 = 128 * 1024 * 1024;
+            let mut limited = io::Read::take(entry, MAX_NATIVE_BYTES + 1);
+            let written = io::copy(&mut limited, &mut out_file)
                 .map_err(|e| format!("Ошибка распаковки {:?}: {}", out_path, e))?;
+            if written > MAX_NATIVE_BYTES {
+                let _ = fs::remove_file(&out_path);
+                return Err(format!("Превышен допустимый размер native-библиотеки: {}", name));
+            }
         }
     }
 
