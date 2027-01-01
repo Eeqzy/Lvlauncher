@@ -23,16 +23,19 @@ import {
   getModrinthProject,
   getModrinthVersions,
   getProfilesDir,
+  getRunningMinecraft,
   installLoader,
   installLocalMod,
   installModrinthMod,
   installModrinthModpack,
   isTauriRuntime,
+  killRunningMinecraft,
   launchMinecraft,
   loadConfig,
   migrateLegacyInstances,
   minimizeLauncherWindow,
   onDownloadProgress,
+  onGameInstancesChanged,
   onGameLog,
   openGameFolder,
   pickFolder,
@@ -57,6 +60,7 @@ import {
   type ModrinthProject,
   type ModrinthProjectDetail,
   type ModrinthVersionInfo,
+  type RunningGameInstance,
 } from "./api/tauri";
 import { AccentLogo } from "./components/AccentLogo";
 import { ColorPicker } from "./components/ColorPicker";
@@ -136,7 +140,7 @@ const STORAGE_ACCENT_KEY = "lvlauncher.accent";
 const STORAGE_SNOW_KEY = "lvlauncher.snowfall";
 const STORAGE_MC_VERSIONS_KEY = "lvlauncher.mc_versions_cache";
 const STORAGE_CATALOG_CACHE_KEY = "lvlauncher.catalog_cache_v1";
-const LAUNCH_MIN_HOLD_MS = 3500;
+const LAUNCH_MIN_HOLD_MS = 2500;
 const CATALOG_CACHE_MAX_ENTRIES = 30;
 const catalogMemoryCache = new Map<string, { items: ModrinthProject[]; ts: number }>();
 
@@ -628,7 +632,7 @@ function AboutLauncher({
       </button>
       <button
         type="button"
-        onClick={() => openExternalLink("https://t.me/+XDrgxzXNKwo3NzVi")}
+        onClick={() => openExternalLink("https://t.me/lvlaunch")}
         className="inline-flex min-h-10 items-center gap-1.5 rounded-md text-sm text-warm hover:underline"
       >
         Telegram<Icon name="external" size={13}/>
@@ -1063,6 +1067,9 @@ export default function App() {
   // Download & launch progress
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
   const [isLaunching, setIsLaunching] = useState(false);
+  const [runningInstances, setRunningInstances] = useState<RunningGameInstance[]>([]);
+  const [playMenuOpen, setPlayMenuOpen] = useState(false);
+  const playMenuBox = useRef<HTMLDivElement>(null);
   const isLaunchingRef = useRef(false);
   const launchHoldTimerRef = useRef<number | null>(null);
   const [notice, setNotice] = useState("");
@@ -1188,11 +1195,18 @@ export default function App() {
   useEffect(() => {
     let unlistenProgress: (() => void) | undefined;
     let unlistenLog: (() => void) | undefined;
+    let unlistenInstances: (() => void) | undefined;
 
     async function init() {
       if (isTauriRuntime()) {
         try {
           unlistenProgress = await onDownloadProgress((p) => { setDownloadProgress(p); });
+          unlistenInstances = await onGameInstancesChanged((list) => {
+            setRunningInstances(Array.isArray(list) ? list : []);
+          });
+          getRunningMinecraft()
+            .then((list) => setRunningInstances(Array.isArray(list) ? list : []))
+            .catch(() => {});
           unlistenLog = await onGameLog((line) => {
             const exitMatch = line.match(/\[LVLauncher\] Minecraft exited with status:\s*(.+)/);
             if (exitMatch && !/(?:exit code:\s*0|^0$)\s*$/i.test(exitMatch[1].trim())) {
@@ -1340,8 +1354,27 @@ export default function App() {
     return () => {
       unlistenProgress?.();
       unlistenLog?.();
+      unlistenInstances?.();
     };
   }, [writeLog, clearLaunchHold]);
+
+  useEffect(() => {
+    if (!playMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (playMenuBox.current && !playMenuBox.current.contains(e.target as Node)) {
+        setPlayMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPlayMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [playMenuOpen]);
 
   const runUpdateCheck = useCallback(async (manual = false) => {
     if (!isTauriRuntime()) {
@@ -1913,9 +1946,11 @@ export default function App() {
           gameDir,
           instanceDir: activeInstanceDir || null,
           instanceId: activeInstance.id,
+          instanceName: activeInstance.name,
           username: activeAccount.username,
           uuid: activeAccount.uuid,
           accessToken: activeAccount.access_token,
+          accountType: activeAccount.account_type,
           ramMb: ram,
         })
       : null;
@@ -1969,9 +2004,11 @@ export default function App() {
         gameDir,
         instanceDir: activeInstanceDir || null,
         instanceId: activeInstance.id,
+        instanceName: activeInstance.name,
         username: activeAccount.username,
         uuid: activeAccount.uuid,
         accessToken: activeAccount.access_token,
+        accountType: activeAccount.account_type,
         ramMb: ram,
       });
 
@@ -2546,14 +2583,79 @@ export default function App() {
               </section>}
             </div>
           </>}
-          <div className="w-[190px] shrink-0">
-            {!isLaunching && !downloadProgress ? (
-              isVersionInstalled(selectedLoader, selectedVersion) ? (
-                <button onClick={() => void handleLaunch()} className={`${primary} h-[46px] w-full gap-2 tracking-[0.07em]`}><Icon name="play" size={19}/>ИГРАТЬ</button>
-              ) : (
-                <button onClick={() => void handleDownloadOnly()} className={`${primary} h-[46px] w-full gap-2 tracking-[0.07em]`}><Icon name="download" size={18}/>ЗАГРУЗИТЬ</button>
-              )
-            ) : (
+          <div ref={playMenuBox} className="relative w-[190px] shrink-0">
+            {playMenuOpen && runningInstances.length > 0 && (
+              <div
+                role="menu"
+                aria-label="Управление окнами игры"
+                className={`${popoverSurface} right-0 min-w-[235px] max-w-[300px] gap-1 p-1.5`}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setPlayMenuOpen(false);
+                    void handleLaunch();
+                  }}
+                  className="flex min-h-9 w-full items-center gap-2 rounded-[8px] px-2.5 text-left text-sm font-medium text-ink hover:bg-hover"
+                >
+                  <Icon name="play" size={14}/>
+                  <span className="truncate">Запустить ещё окно</span>
+                </button>
+                {runningInstances.length === 1 ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPlayMenuOpen(false);
+                      void killRunningMinecraft().catch(e => setNotice(`Ошибка закрытия игры: ${String(e)}`));
+                    }}
+                    className="flex min-h-9 w-full items-center gap-2 rounded-[8px] px-2.5 text-left text-sm font-medium text-[#f27979] hover:bg-hover"
+                  >
+                    <Icon name="x" size={14}/>
+                    <span className="truncate">Закрыть игру</span>
+                  </button>
+                ) : (
+                  <>
+                    <div className="my-0.5 h-px bg-edge"/>
+                    <div className="max-h-40 space-y-0.5 overflow-y-auto">
+                      {runningInstances.map((inst, idx) => (
+                        <button
+                          key={inst.pid}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setPlayMenuOpen(false);
+                            void killRunningMinecraft(inst.pid).catch(e => setNotice(`Ошибка закрытия окна: ${String(e)}`));
+                          }}
+                          className="flex min-h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-left text-xs font-medium text-ink hover:bg-hover"
+                        >
+                          <span className="size-1.5 shrink-0 rounded-full bg-[#6eac82]"/>
+                          <span className="min-w-0 flex-1 truncate">
+                            Закрыть: {inst.instance_name} / {inst.username} (#{idx + 1})
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="my-0.5 h-px bg-edge"/>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setPlayMenuOpen(false);
+                        void killRunningMinecraft().catch(e => setNotice(`Ошибка закрытия игры: ${String(e)}`));
+                      }}
+                      className="flex min-h-9 w-full items-center gap-2 rounded-[8px] px-2.5 text-left text-sm font-medium text-[#f27979] hover:bg-hover"
+                    >
+                      <Icon name="x" size={14}/>
+                      <span className="truncate">Закрыть все окна</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
+            {isLaunching || downloadProgress ? (
               <div className="relative flex h-[46px] w-full min-w-0 items-center gap-2 overflow-hidden rounded-[10px] border border-accent/50 bg-carbon px-3">
                 <div
                   className={`absolute inset-y-0 left-0 border-b-2 border-accent bg-accent/25 transition-[width] duration-150 ${isIndeterminateLaunch ? "animate-pulse" : ""}`}
@@ -2567,6 +2669,33 @@ export default function App() {
                   <div className="truncate text-[11px] text-muted">{downloadProgress?.file ?? ""}</div>
                 </div>
               </div>
+            ) : runningInstances.length > 0 ? (
+              <div className="flex h-[46px] w-full overflow-hidden rounded-[10px] border border-[#6eac82]/45 bg-[#6eac82]/14">
+                <button
+                  type="button"
+                  onClick={() => setPlayMenuOpen(o => !o)}
+                  className="flex min-w-0 flex-1 items-center justify-center gap-2 px-3 text-sm font-bold text-[#6eac82] hover:bg-[#6eac82]/10"
+                >
+                  <span className="size-2 shrink-0 rounded-full bg-[#6eac82]"/>
+                  <span className="truncate">
+                    {runningInstances.length > 1 ? `Запущено (${runningInstances.length})` : "Запущено"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Действия с запущенной игрой"
+                  aria-expanded={playMenuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setPlayMenuOpen(o => !o)}
+                  className="grid w-9 shrink-0 place-items-center border-l border-[#6eac82]/35 text-[#6eac82] hover:bg-[#6eac82]/15"
+                >
+                  <Icon name="down" size={14}/>
+                </button>
+              </div>
+            ) : isVersionInstalled(selectedLoader, selectedVersion) ? (
+              <button onClick={() => void handleLaunch()} className={`${primary} h-[46px] w-full gap-2 tracking-[0.07em]`}><Icon name="play" size={19}/>ИГРАТЬ</button>
+            ) : (
+              <button onClick={() => void handleDownloadOnly()} className={`${primary} h-[46px] w-full gap-2 tracking-[0.07em]`}><Icon name="download" size={18}/>ЗАГРУЗИТЬ</button>
             )}
           </div>
         </footer>}

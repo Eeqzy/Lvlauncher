@@ -242,21 +242,43 @@ export async function findJavaInstallations(): Promise<JavaInfo[]> {
   return invoke<JavaInfo[]>("find_java_installations");
 }
 
+export interface RunningGameInstance {
+  pid: number;
+  seq: number;
+  instance_name: string;
+  username: string;
+  version_id: string;
+}
+
 export async function launchMinecraft(params: {
   javaPath: string;
   versionId: string;
   gameDir: string;
   instanceDir?: string | null;
   instanceId?: string | null;
+  instanceName?: string | null;
   username: string;
   uuid: string;
   accessToken: string;
+  accountType?: string | null;
   ramMb: number;
 }): Promise<void> {
   return invoke<void>("launch_minecraft", {
     ...params,
     instanceDir: params.instanceDir?.trim() ? params.instanceDir.trim() : null,
     instanceId: params.instanceId?.trim() ? params.instanceId.trim() : null,
+    instanceName: params.instanceName?.trim() ? params.instanceName.trim() : null,
+    accountType: params.accountType?.trim() ? params.accountType.trim() : null,
+  });
+}
+
+export async function getRunningMinecraft(): Promise<RunningGameInstance[]> {
+  return invoke<RunningGameInstance[]>("get_running_minecraft");
+}
+
+export async function killRunningMinecraft(pid?: number | null): Promise<number> {
+  return invoke<number>("kill_running_minecraft", {
+    pid: pid ?? null,
   });
 }
 
@@ -450,6 +472,14 @@ export function onGameLog(
   handler: (line: string) => void
 ): Promise<UnlistenFn> {
   return listen<string>("game-log", (event) => {
+    handler(event.payload);
+  });
+}
+
+export function onGameInstancesChanged(
+  handler: (instances: RunningGameInstance[]) => void
+): Promise<UnlistenFn> {
+  return listen<RunningGameInstance[]>("game-instances-changed", (event) => {
     handler(event.payload);
   });
 }

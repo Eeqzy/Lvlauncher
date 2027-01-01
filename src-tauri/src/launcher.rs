@@ -9,6 +9,8 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -453,7 +455,7 @@ fn is_quick_play_flag(arg: &str) -> bool {
     )
 }
 
-fn sanitize_game_args(raw_args: Vec<String>) -> Vec<String> {
+fn sanitize_game_args(raw_args: Vec<String>, is_offline: bool) -> Vec<String> {
     let mut sanitized = Vec::with_capacity(raw_args.len());
     let mut i = 0;
 
@@ -473,6 +475,20 @@ fn sanitize_game_args(raw_args: Vec<String>) -> Vec<String> {
                 i += 1;
                 continue;
             }
+        }
+
+        // Offline accounts must not send MSA-only xuid/clientId flags (1.16.4+ disables Multiplayer)
+        if is_offline && matches!(arg.as_str(), "--xuid" | "--clientId") {
+            i += 1;
+            if i < raw_args.len() && !raw_args[i].starts_with("--") {
+                i += 1;
+            }
+            continue;
+        }
+
+        if is_offline && (arg.starts_with("--xuid=") || arg.starts_with("--clientId=")) {
+            i += 1;
+            continue;
         }
 
         if arg.starts_with("--") && i + 1 < raw_args.len() && !raw_args[i + 1].starts_with("--") {
@@ -583,6 +599,90 @@ fn hash_str_sha1(value: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunningGameInstance {
+    pub pid: u32,
+    pub seq: u64,
+    pub instance_name: String,
+    pub username: String,
+    pub version_id: String,
+}
+
+static RUNNING_INSTANCES: OnceLock<Mutex<Vec<RunningGameInstance>>> = OnceLock::new();
+static NEXT_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn running_instances() -> &'static Mutex<Vec<RunningGameInstance>> {
+    RUNNING_INSTANCES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn snapshot_running_instances() -> Vec<RunningGameInstance> {
+    running_instances()
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default()
+}
+
+fn emit_running_instances(app_handle: &AppHandle) {
+    let list = snapshot_running_instances();
+    let _ = app_handle.emit("game-instances-changed", list);
+}
+
+#[tauri::command]
+pub fn get_running_minecraft() -> Vec<RunningGameInstance> {
+    snapshot_running_instances()
+}
+
+fn kill_pid_tree(pid: u32) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let status = cmd
+            .status()
+            .map_err(|e| format!("Не удалось выполнить taskkill для PID {}: {}", pid, e))?;
+        if !status.success() {
+            // Process may already be exiting; ignore non-zero only if already gone
+            let _ = status;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn kill_running_minecraft(pid: Option<u32>, app_handle: AppHandle) -> Result<usize, String> {
+    let pids_to_kill: Vec<u32> = {
+        let mut guard = running_instances()
+            .lock()
+            .map_err(|_| "Не удалось получить доступ к списку процессов".to_string())?;
+        let targets: Vec<u32> = match pid {
+            Some(target) => guard
+                .iter()
+                .filter(|item| item.pid == target)
+                .map(|item| item.pid)
+                .collect(),
+            None => guard.iter().map(|item| item.pid).collect(),
+        };
+        guard.retain(|item| !targets.contains(&item.pid));
+        targets
+    };
+
+    for target_pid in &pids_to_kill {
+        kill_pid_tree(*target_pid)?;
+    }
+
+    emit_running_instances(&app_handle);
+    Ok(pids_to_kill.len())
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct LaunchArgsMeta {
     version_id: String,
@@ -595,6 +695,7 @@ struct LaunchArgsMeta {
     username: String,
     uuid: String,
     token_hash: String,
+    user_type: String,
     profile_mtime_secs: u64,
 }
 
@@ -602,6 +703,9 @@ fn spawn_and_monitor(
     mut cmd: Command,
     java_path: &str,
     effective_game_dir: &Path,
+    instance_name: String,
+    username: String,
+    version_id: String,
     app_handle: AppHandle,
 ) -> Result<(), String> {
     cmd.current_dir(effective_game_dir)
@@ -613,6 +717,21 @@ fn spawn_and_monitor(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Ошибка запуска Java ({}): {}", java_path, e))?;
+
+    let spawned_pid = child.id();
+    if let Some(pid) = spawned_pid {
+        let seq = NEXT_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut list) = running_instances().lock() {
+            list.push(RunningGameInstance {
+                pid,
+                seq,
+                instance_name,
+                username,
+                version_id,
+            });
+        }
+        emit_running_instances(&app_handle);
+    }
 
     if let Some(stdout) = child.stdout.take() {
         let handle = app_handle.clone();
@@ -634,10 +753,17 @@ fn spawn_and_monitor(
         });
     }
 
-    // Keep waiting in background so zombie processes are reaped
+    // Keep waiting in background so zombie processes are reaped and PID state stays accurate
     let handle = app_handle.clone();
     tokio::spawn(async move {
-        if let Ok(status) = child.wait().await {
+        let status = child.wait().await;
+        if let Some(pid) = spawned_pid {
+            if let Ok(mut list) = running_instances().lock() {
+                list.retain(|item| item.pid != pid);
+            }
+            emit_running_instances(&handle);
+        }
+        if let Ok(status) = status {
             let _ = handle.emit(
                 "game-log",
                 format!("[LVLauncher] Minecraft exited with status: {}", status),
@@ -656,13 +782,33 @@ pub async fn launch_minecraft(
     game_dir: String,
     instance_dir: Option<String>,
     instance_id: Option<String>,
+    instance_name: Option<String>,
     username: String,
     uuid: String,
     access_token: String,
+    account_type: Option<String>,
     ram_mb: u32,
     app_handle: AppHandle,
 ) -> Result<(), String> {
     validate_safe_segment(&version_id)?;
+
+    let is_offline = account_type
+        .as_deref()
+        .map(|t| t.eq_ignore_ascii_case("offline"))
+        .unwrap_or_else(|| access_token.trim().is_empty() || access_token.trim() == "0");
+    let effective_user_type = if is_offline { "legacy" } else { "msa" };
+    let effective_access_token = if access_token.trim().is_empty() {
+        "0"
+    } else {
+        access_token.trim()
+    };
+    let display_instance_name = instance_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| instance_id.clone())
+        .unwrap_or_else(|| version_id.clone());
 
     let game_path = PathBuf::from(&game_dir);
     let effective_game_dir = minecraft_game_dir(&game_path);
@@ -734,7 +880,8 @@ pub async fn launch_minecraft(
         ram_mb,
         username: username.clone(),
         uuid: uuid.clone(),
-        token_hash: hash_str_sha1(&access_token),
+        token_hash: hash_str_sha1(effective_access_token),
+        user_type: effective_user_type.to_string(),
         profile_mtime_secs: current_mtime,
     };
 
@@ -749,7 +896,15 @@ pub async fn launch_minecraft(
                 if saved_meta == expected_meta {
                     let mut cmd = Command::new(&java_path);
                     cmd.arg(format!("@{}", args_file_path.to_string_lossy()));
-                    return spawn_and_monitor(cmd, &java_path, &effective_game_dir, app_handle);
+                    return spawn_and_monitor(
+                        cmd,
+                        &java_path,
+                        &effective_game_dir,
+                        display_instance_name,
+                        username,
+                        version_id,
+                        app_handle,
+                    );
                 }
             }
         }
@@ -817,12 +972,12 @@ pub async fn launch_minecraft(
         ("${assets_root}", &assets_root_str),
         ("${assets_index_name}", &cache.assets_index_name),
         ("${auth_uuid}", &uuid),
-        ("${auth_access_token}", &access_token),
-        ("${user_type}", "msa"),
+        ("${auth_access_token}", effective_access_token),
+        ("${user_type}", effective_user_type),
         ("${version_type}", &cache.version_type),
         ("${natives_directory}", &natives_str),
         ("${launcher_name}", "LVLauncher"),
-        ("${launcher_version}", "0.2.2"),
+        ("${launcher_version}", "0.2.7"),
         ("${classpath}", &cache.classpath),
         ("${library_directory}", &libs_dir_str),
         ("${classpath_separator}", cp_sep),
@@ -886,7 +1041,7 @@ pub async fn launch_minecraft(
         .iter()
         .map(|arg| substitute_vars(arg, &vars))
         .collect();
-    cmd_args.extend(sanitize_game_args(raw_game_args));
+    cmd_args.extend(sanitize_game_args(raw_game_args, is_offline));
 
     if matches!(loader_kind, LoaderKind::Forge | LoaderKind::NeoForge) {
         if let Some(dir) = resolved_profile_mods_dir.as_deref() {
@@ -917,5 +1072,13 @@ pub async fn launch_minecraft(
         cmd.args(&cmd_args);
     }
 
-    spawn_and_monitor(cmd, &java_path, &effective_game_dir, app_handle)
+    spawn_and_monitor(
+        cmd,
+        &java_path,
+        &effective_game_dir,
+        display_instance_name,
+        username,
+        version_id,
+        app_handle,
+    )
 }

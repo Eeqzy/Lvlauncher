@@ -399,6 +399,8 @@ pub fn run() {
             downloader::get_installed_versions,
             java::find_java_installations,
             launcher::launch_minecraft,
+            launcher::get_running_minecraft,
+            launcher::kill_running_minecraft,
             mods_manager::get_installed_mods,
             mods_manager::toggle_mod,
             mods_manager::delete_mod,
