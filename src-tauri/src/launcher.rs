@@ -696,6 +696,8 @@ struct LaunchArgsMeta {
     uuid: String,
     token_hash: String,
     user_type: String,
+    #[serde(default)]
+    offline_env_rev: u32,
     profile_mtime_secs: u64,
 }
 
@@ -882,6 +884,7 @@ pub async fn launch_minecraft(
         uuid: uuid.clone(),
         token_hash: hash_str_sha1(effective_access_token),
         user_type: effective_user_type.to_string(),
+        offline_env_rev: 2,
         profile_mtime_secs: current_mtime,
     };
 
@@ -1007,6 +1010,16 @@ pub async fn launch_minecraft(
     }
 
     cmd_args.push(format!("-Djava.library.path={}", natives_str));
+
+    // For offline accounts, prevent authlib from querying Mojang/Microsoft privilege
+    // endpoints (which return HTTP 401 and disable Multiplayer & Realms in 1.16.4+).
+    if is_offline {
+        cmd_args.push("-Dminecraft.api.env=custom".to_string());
+        cmd_args.push("-Dminecraft.api.auth.host=https://nope.invalid".to_string());
+        cmd_args.push("-Dminecraft.api.account.host=https://nope.invalid".to_string());
+        cmd_args.push("-Dminecraft.api.session.host=https://nope.invalid".to_string());
+        cmd_args.push("-Dminecraft.api.services.host=https://nope.invalid".to_string());
+    }
 
     let loader_kind = detect_loader_kind(&version_id, &cache.main_class);
     if !profile_mods_dir_str.is_empty() {
